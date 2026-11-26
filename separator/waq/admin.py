@@ -84,7 +84,7 @@ class WaqFlowAdmin(admin.ModelAdmin):
                 )
             },
         ),
-        ("Notifications", {"fields": ("notify_bitrix_user_id", "notify_telegram")}),
+        ("Notifications", {"fields": ("notify_bitrix_user_id", "notify_telegram", "notify_telegram_chat_id")}),
     )
 
 
@@ -113,8 +113,9 @@ class WaqLeadAdmin(admin.ModelAdmin):
         "reminder_sent_at",
         "replied_at",
         "outcome_source",
+        "delivery_status",
     )
-    list_filter = ("state", "outcome_source", "form_type", "site", "wa_allowed")
+    list_filter = ("state", "outcome_source", "delivery_status", "form_type", "site", "wa_allowed")
     search_fields = ("deal_id", "phone", "project", "campaign_id", "confirmation_wamid", "reminder_wamid")
     readonly_fields = ("received_at",)
     raw_id_fields = ("flow",)

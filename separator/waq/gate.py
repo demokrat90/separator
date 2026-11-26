@@ -274,6 +274,9 @@ def gate(lead_id, kind):
 
         # 6. Sender / template configuration.
         problem = _misconfiguration(cfg, kind)
+        if not problem and effective.in_flow and not (lead.project or "").strip() and not effective.project_fallback:
+            # The template's {{1}} would go out empty: refuse, never send it bare.
+            problem = "flow lead has no project and the flow has no project_fallback"
         if problem:
             WaqEvent.objects.create(
                 lead=lead,

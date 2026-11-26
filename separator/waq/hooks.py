@@ -165,6 +165,67 @@ def handle_inbound_value(value, phone=None):
         return ["error"]
 
 
+DELIVERY_STATUSES = ("sent", "delivered", "read", "failed")
+
+
+def slim_status(item):
+    """What process_status needs: wamid, status, Meta time and the first error.
+
+    The recipient's number, the conversation and pricing are not passed on.
+    """
+    errors = item.get("errors") or []
+    first = errors[0] if errors and isinstance(errors[0], dict) else {}
+    title = first.get("title") or first.get("message")
+    return {
+        "id": item.get("id"),
+        "status": item.get("status"),
+        "timestamp": item.get("timestamp"),
+        "error_code": first.get("code"),
+        "error_title": str(title)[:255] if title else None,
+    }
+
+
+def handle_status_value(value, phone=None):
+    """Queue process_status for Meta's statuses of our confirmation templates.
+
+    Matched by WaqLead.confirmation_wamid only: statuses of any other message
+    (bot replies, operators' messages, other numbers) are ignored. One indexed
+    SELECT per webhook, no lock, no HTTP. Returns short statuses; never raises.
+    """
+    try:
+        items = [
+            item
+            for item in (value.get("statuses") or [])
+            if isinstance(item, dict) and item.get("id") and item.get("status") in DELIVERY_STATUSES
+        ]
+        if not items:
+            return []
+        from .models import WaqLead
+
+        wamids = {str(item["id"]) for item in items}
+        leads = dict(
+            WaqLead.objects.filter(confirmation_wamid__in=wamids).values_list("confirmation_wamid", "id")
+        )
+        from . import tasks
+
+        handled = []
+        for item in items:
+            try:
+                lead_id = leads.get(str(item["id"]))
+                if lead_id is None:
+                    handled.append("not ours")
+                    continue
+                publish(tasks.process_status, [lead_id, slim_status(item)])
+                handled.append("queued")
+            except Exception as exc:
+                logger.error("waq: status hook failed: %s", exc)
+                handled.append("error")
+        return handled
+    except Exception as exc:
+        logger.error("waq: handle_status_value failed: %s", exc)
+        return ["error"]
+
+
 def handle_quality_update(value):
     """phone_number_quality_update webhook: record + queue an alert. Never raises."""
     try:

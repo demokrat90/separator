@@ -15,7 +15,7 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from . import alerts, classify, flows, hooks, localtime
+from . import alerts, classify, flows, hooks, localtime, notify
 from .gate import KIND_CONFIRMATION, KIND_REMINDER, gate, post_message
 from .models import WaqEvent, WaqLead, WaqPhone, WaqSettings
 
@@ -28,6 +28,15 @@ AUTOSTOP_NEGATIVE_ABS = 3
 AUTOSTOP_MIN_CONFIRMATIONS = 5
 AUTOSTOP_NEGATIVE_SHARE = 0.30
 
+# A flow lead whose confirmation has no "delivered" this long after the send
+# gets one comment and one notification (checked by run_schedule).
+UNDELIVERED_NOTICE_AFTER = timedelta(hours=2)
+
+# Delivery statuses (Meta `statuses` webhook) of the confirmation, in order.
+# failed is final and is not taken after delivered / read.
+STATUS_RANK = {"sent": 1, "delivered": 2, "read": 3}
+STATUS_FAILED = "failed"
+
 # What the deal timeline comment says for each class.
 COMMENT_LABELS = {
     classify.QUAL: "подтвердил заявку",
@@ -39,6 +48,15 @@ MEDIA_LABEL = "медиа, не расшифровано"
 FLOW_MEDIA_COMMENT = "AI: медиа, не расшифровано · посмотреть вручную"
 NOT_LEAD_BUTTON_LABEL = "нажал кнопку «нет»"
 NOT_LEAD_TEXT_LABEL = "по тексту ответа: не оставлял заявку / ошибся номером / спам / не по делу"
+# Delivery of the confirmation (flow leads only).
+FAILED_COMMENT = "AI: НЕ ДОСТАВЛЕНО"
+UNDELIVERED_COMMENT = "AI: пока не доставлено · 2 ч после отправки"
+LATE_DELIVERY_COMMENT = "AI: доставлено с опозданием"
+SILENCE_COMMENTS = {
+    "read": "AI: прочитано, ответа нет",
+    "delivered": "AI: доставлено, ответа нет",
+}
+SILENCE_UNDELIVERED_COMMENT = "AI: не доставлено, ответа нет"
 OUTCOME_COMMENTS = {
     classify.STOP: "AI: СТОП",
     classify.WHO: "AI: спросил „кто это“",
@@ -93,6 +111,9 @@ def run_schedule():
         Q(confirmation_attempted_at__lte=answer_deadline) | Q(confirmation_sent_at__lte=answer_deadline),
         replied_at__isnull=True,
     ).update(state=WaqLead.STATE_NO_ANSWER, no_answer_at=now)
+    if expired:
+        _comment_silence(cfg, now)
+    _notice_undelivered(cfg, now)
 
     if not cfg.reminder_enabled:
         return {"no_answer": expired, "reminders": "disabled"}
@@ -115,6 +136,121 @@ def run_schedule():
         status = gate(lead.id, KIND_REMINDER).status
         outcomes[status] = outcomes.get(status, 0) + 1
     return {"no_answer": expired, **outcomes}
+
+
+def _flow_lead_q():
+    return Q(flow__isnull=False) | ~Q(campaign_id="")
+
+
+def _comment_silence(cfg, now):
+    """Flow leads just marked no_answer: one comment by the delivery status;
+    the deal is not moved, nothing is sent."""
+    for lead in WaqLead.objects.filter(_flow_lead_q(), state=WaqLead.STATE_NO_ANSWER, no_answer_at=now):
+        comment = SILENCE_COMMENTS.get(lead.delivery_status, SILENCE_UNDELIVERED_COMMENT)
+        _timeline_comment(cfg, lead, comment)
+
+
+def _notice_undelivered(cfg, now):
+    """Flow leads still waiting whose confirmation went out 2 h ago and has no
+    delivered / read / failed yet: one comment + one notification each."""
+    due = WaqLead.objects.filter(
+        WaqLead.awaiting_reply_q(),
+        _flow_lead_q(),
+        confirmation_sent_at__lte=now - UNDELIVERED_NOTICE_AFTER,
+        delivery_status__in=("", "sent"),
+        undelivered_noticed_at__isnull=True,
+        replied_at__isnull=True,
+    ).exclude(confirmation_wamid="")
+    noticed = 0
+    for lead in due:
+        # Claim first: an overlapping run or a delivered status arriving
+        # meanwhile must not produce a second (or a wrong) notice.
+        claimed = WaqLead.objects.filter(
+            pk=lead.pk, undelivered_noticed_at__isnull=True, delivery_status__in=("", "sent")
+        ).update(undelivered_noticed_at=now)
+        if not claimed:
+            continue
+        noticed += 1
+        _timeline_comment(cfg, lead, UNDELIVERED_COMMENT)
+        notify.notify(lead, notify.KIND_UNDELIVERED, " · ".join(p for p in (UNDELIVERED_COMMENT, lead.project) if p))
+    return noticed
+
+
+# ------------------------------------------------------------------------ statuses
+
+
+def _join(*parts):
+    return " · ".join(str(part) for part in parts if part not in (None, ""))
+
+
+@shared_task(queue=QUEUE, acks_late=False, ignore_result=True)
+def process_status(lead_id, status):
+    """A Meta delivery status of the lead's confirmation (queued by the hook).
+
+    Every lead: the status fields (monotonic, failed final). A lead with a flow
+    also: failed -> state failed (if it was still waiting), a deal comment and
+    a notification; delivered / read after the 2 h notice -> a comment.
+    Repeated webhooks change nothing and repeat nothing.
+    """
+    status = status if isinstance(status, dict) else {}
+    new = status.get("status")
+    wamid = status.get("id")
+    if not wamid or (new not in STATUS_RANK and new != STATUS_FAILED):
+        return "ignored"
+    at = hooks.message_time(status) or timezone.now()
+
+    with transaction.atomic():
+        lead = WaqLead.objects.select_for_update().filter(pk=lead_id).first()
+        if lead is None or not lead.confirmation_wamid or lead.confirmation_wamid != wamid:
+            return "not ours"
+        current = lead.delivery_status
+        current_rank = STATUS_RANK.get(current, 0)
+        in_flow = flows.is_flow_lead(lead)
+        late_delivery = False
+        if current == STATUS_FAILED:
+            return "unchanged"
+        if new == STATUS_FAILED:
+            if current_rank >= STATUS_RANK["delivered"]:
+                # It did reach the phone: a stray failure is not trusted.
+                return "unchanged"
+            code = status.get("error_code")
+            lead.delivery_status = STATUS_FAILED
+            lead.failed_at = at
+            lead.delivery_error_code = "" if code in (None, "") else str(code)[:32]
+            lead.delivery_error_title = (status.get("error_title") or "")[:255]
+            update = ["delivery_status", "failed_at", "delivery_error_code", "delivery_error_title"]
+            if in_flow and lead.awaits_reply() and lead.replied_at is None:
+                # Not delivered: nobody can answer it. Not counted by the autostop.
+                lead.state = WaqLead.STATE_FAILED
+                update.append("state")
+        else:
+            if STATUS_RANK[new] <= current_rank:
+                return "unchanged"
+            late_delivery = (
+                current_rank < STATUS_RANK["delivered"] and lead.undelivered_noticed_at is not None
+            )
+            lead.delivery_status = new
+            update = ["delivery_status"]
+            if new == "delivered" and lead.delivered_at is None:
+                lead.delivered_at = at
+                update.append("delivered_at")
+            if new == "read" and lead.read_at is None:
+                lead.read_at = at
+                update.append("read_at")
+        lead.save(update_fields=update)
+
+    if not in_flow:
+        return new
+    cfg = WaqSettings.load()
+    if new == STATUS_FAILED:
+        code_part = f"код {lead.delivery_error_code}" if lead.delivery_error_code else ""
+        _timeline_comment(cfg, lead, _join(FAILED_COMMENT, code_part, lead.delivery_error_title))
+        notify.notify(
+            lead, notify.KIND_FAILED, _join(FAILED_COMMENT, lead.project, code_part, lead.delivery_error_title)
+        )
+    elif late_delivery:
+        _timeline_comment(cfg, lead, LATE_DELIVERY_COMMENT)
+    return new
 
 
 # -------------------------------------------------------------------------- reply
@@ -330,6 +466,11 @@ def process_reply(lead_id, message):
     if reply_status in REPLY_NOTES:
         parts.append(REPLY_NOTES[reply_status])
     _timeline_comment(cfg, lead, " · ".join(part for part in parts if part))
+
+    # 4. A question in a flow: a person gets it verbatim right away (one
+    #    notification per inbound message - duplicates stopped above).
+    if in_flow and label == classify.QUAL_QUESTION:
+        notify.notify(lead, notify.KIND_QUESTION, notify.question_text(lead, classify.message_text(message)))
 
     if is_qual:
         return "qualified"

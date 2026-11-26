@@ -519,10 +519,11 @@ def test_flow_lead_never_gets_the_global_fallback(cfg, graph):
 
     flow = make_flow(project_fallback="")
     lead = make_flow_lead(flow, project="")
-    gate(lead.id, KIND_CONFIRMATION)
-    components = graph.calls[0]["payload"]["template"]["components"]
-    assert all(component["type"] != "body" for component in components)
-    assert "Test Project Fallback" not in json.dumps(graph.calls[0]["payload"])
+    # Task 3: instead of going out with an empty {{1}} (or the global
+    # fallback) the template is refused as misconfigured.
+    assert gate(lead.id, KIND_CONFIRMATION).status == gate_module.REASON_MISCONFIGURED
+    assert graph.calls == []
+    assert "Test Project Fallback" not in json.dumps([call["payload"] for call in graph.calls])
 
 
 def test_flow_switch_governs_its_lead_not_the_global_one(cfg, graph):

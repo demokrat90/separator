@@ -1635,6 +1635,11 @@ def event_processing(raw_body=None, signature=None, app_id=None, host=None):
             waq_hooks.handle_inbound_value(value, phone)
         except Exception as exc:
             logger.error(f"waq inbound hook failed: {exc}")
+        # Delivery statuses of waq confirmations (same rules as above).
+        try:
+            waq_hooks.handle_status_value(value, phone)
+        except Exception as exc:
+            logger.error(f"waq status hook failed: {exc}")
 
     # ctwa bot
     bot = Bot.objects.filter(phone=phone).first()

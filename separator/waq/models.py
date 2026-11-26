@@ -128,6 +128,10 @@ class WaqFlow(models.Model):
 
     notify_bitrix_user_id = models.PositiveIntegerField(null=True, blank=True)
     notify_telegram = models.BooleanField(default=False)
+    # Empty = the global WaqSettings.alert_chat_id.
+    notify_telegram_chat_id = models.CharField(
+        max_length=64, blank=True, default="", help_text="Telegram chat for this flow; empty = the alert chat"
+    )
 
     class Meta:
         verbose_name = "WAQ flow"
@@ -219,7 +223,8 @@ class WaqLead(models.Model):
     # attempt is recorded is never sent again, even after an error or timeout.
     confirmation_attempted_at = models.DateTimeField(null=True, blank=True, db_index=True)
     reminder_attempted_at = models.DateTimeField(null=True, blank=True, db_index=True)
-    confirmation_wamid = models.CharField(max_length=255, blank=True, default="")
+    # Indexed: the statuses webhook looks the lead up by it.
+    confirmation_wamid = models.CharField(max_length=255, blank=True, default="", db_index=True)
     confirmation_sent_at = models.DateTimeField(null=True, blank=True, db_index=True)
     reminder_wamid = models.CharField(max_length=255, blank=True, default="")
     reminder_sent_at = models.DateTimeField(null=True, blank=True, db_index=True)
@@ -229,6 +234,18 @@ class WaqLead(models.Model):
     no_answer_at = models.DateTimeField(null=True, blank=True)
     outcome_source = models.CharField(max_length=16, choices=SOURCE_CHOICES, blank=True, default="")
     last_error = models.TextField(blank=True, default="")
+
+    # Meta's delivery statuses of the confirmation (by confirmation_wamid).
+    # sent -> delivered -> read never goes back; failed is final and is not
+    # taken after a delivered / read.
+    delivery_status = models.CharField(max_length=16, blank=True, default="")
+    delivery_error_code = models.CharField(max_length=32, blank=True, default="")
+    delivery_error_title = models.CharField(max_length=255, blank=True, default="")
+    delivered_at = models.DateTimeField(null=True, blank=True)
+    read_at = models.DateTimeField(null=True, blank=True)
+    failed_at = models.DateTimeField(null=True, blank=True)
+    # When the "not delivered yet" notice went out (a flow lead, once).
+    undelivered_noticed_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         indexes = [models.Index(fields=["phone", "state"], name="waq_lead_phone_state")]
@@ -293,6 +310,7 @@ class WaqEvent(models.Model):
     KIND_REPLY_ERROR = "reply_error"
     KIND_MISCONFIGURED = "misconfigured"
     KIND_QUEUE_ERROR = "queue_error"
+    KIND_NOTIFY_ERROR = "notify_error"  # a flow notification (Bitrix / Telegram) failed
 
     lead = models.ForeignKey(
         WaqLead, on_delete=models.SET_NULL, null=True, blank=True, related_name="events"

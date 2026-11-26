@@ -1,0 +1,109 @@
+"""Notifications to a person about a lead with a flow (WaqFlow).
+
+Channels, each only if set on the flow:
+  - Bitrix: im.notify.system.add to flow.notify_bitrix_user_id;
+  - Telegram (flow.notify_telegram): flow.notify_telegram_chat_id, or the
+    global alert chat when that is empty.
+
+The text may carry the customer's name, number and question: it is never
+logged and never stored in WaqEvent. A failing channel is recorded as a
+notify_error event (no text) and never breaks the caller. Runs on the waq
+worker only (HTTP calls), never on the webhook path.
+"""
+
+import logging
+
+from . import alerts
+from .models import WaqEvent
+
+logger = logging.getLogger("django")
+
+KIND_FAILED = "failed"
+KIND_UNDELIVERED = "undelivered"
+KIND_QUESTION = "question"
+
+QUESTION_MAX = 1000
+
+
+def deal_url(cfg, lead):
+    """Link to the deal on the portal of the sender's open line - the portal
+    every other waq call to Bitrix goes to. '' if it is not known."""
+    try:
+        line = cfg.phone.line if cfg is not None and cfg.phone is not None else None
+        portal = line.portal if line is not None else None
+        if portal is None or not portal.domain:
+            return ""
+        return f"{portal.protocol or 'https'}://{portal.domain}/crm/deal/details/{lead.deal_id}/"
+    except Exception as exc:
+        logger.error("waq: deal link unavailable for deal %s: %s", lead.deal_id, type(exc).__name__)
+        return ""
+
+
+def question_text(lead, question):
+    """The customer's question as the notification body (cut to 1000 chars)."""
+    question = (question or "").strip()[:QUESTION_MAX]
+    who = " · ".join(part for part in ((lead.name or "").strip(), lead.phone) if part)
+    return "\n".join(["AI: ВОПРОС КЛИЕНТА · " + ((lead.project or "").strip() or "—"), who, question])
+
+
+def notify(lead, kind, text):
+    """Send `text` (plus the deal reference) through the channels of the
+    lead's flow. Never raises. `kind` is for the error record only."""
+    try:
+        flow = lead.flow if lead.flow_id else None
+        if flow is None:
+            return
+        wants_bitrix = bool(flow.notify_bitrix_user_id)
+        wants_telegram = bool(flow.notify_telegram)
+        if not (wants_bitrix or wants_telegram):
+            return
+        from .models import WaqSettings
+
+        cfg = WaqSettings.objects.select_related("phone", "phone__line", "phone__line__portal").get(
+            pk=WaqSettings.SINGLETON_PK
+        )
+        url = deal_url(cfg, lead)
+        message = f"{text}\nСделка {lead.deal_id}" + (f": {url}" if url else "")
+    except Exception as exc:
+        _failed(lead, kind, "setup", exc)
+        return
+
+    if wants_bitrix:
+        try:
+            from separator.bitrix.crest import call_method
+
+            from . import tasks
+
+            appinstance = tasks._app_instance(cfg)
+            if appinstance is None:
+                raise Exception("no Bitrix app instance for the sender line")
+            call_method(
+                appinstance,
+                "im.notify.system.add",
+                {"USER_ID": flow.notify_bitrix_user_id, "MESSAGE": message},
+            )
+        except Exception as exc:
+            _failed(lead, kind, "bitrix", exc)
+
+    if wants_telegram:
+        try:
+            chat_id = (flow.notify_telegram_chat_id or "").strip() or None
+            if not alerts.send_to_chat(message, chat_id):
+                raise Exception("telegram did not accept the notification")
+        except Exception as exc:
+            _failed(lead, kind, "telegram", exc)
+
+
+def _failed(lead, kind, channel, exc):
+    # The exception text of these calls never contains our message; still,
+    # keep it short and never add the notification text itself.
+    error = f"{type(exc).__name__}: {str(exc)[:300]}"
+    logger.error("waq: %s notification (%s) failed for deal %s: %s", kind, channel, lead.deal_id, error)
+    try:
+        WaqEvent.objects.create(
+            lead=lead,
+            kind=WaqEvent.KIND_NOTIFY_ERROR,
+            data={"deal_id": lead.deal_id, "kind": kind, "channel": channel, "error": error},
+        )
+    except Exception as record_exc:
+        logger.error("waq: could not record a notify error: %s", record_exc)
