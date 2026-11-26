@@ -41,9 +41,14 @@ def env(cfg, graph, alerts_sent, monkeypatch):
     from separator.bitrix import crest
     from separator.bitrix import tasks as bitrix_tasks
 
-    monkeypatch.setattr(
-        crest, "call_method", lambda app, method, data=None, **kw: bitrix_calls.append((method, data)) or {"result": True}
-    )
+    def fake_call_method(app, method, data=None, **kw):
+        bitrix_calls.append((method, data))
+        if method == "crm.deal.get":
+            # A deal with a contact (the flow's responsible is put on it too).
+            return {"result": {"CONTACT_ID": "501"}}
+        return {"result": True}
+
+    monkeypatch.setattr(crest, "call_method", fake_call_method)
     monkeypatch.setattr(bitrix_tasks.send_messages, "apply_async", lambda *a, **kw: None)
     monkeypatch.setattr(
         alerts, "send_to_chat", lambda text, chat_id=None, **kw: telegram.append((text, chat_id)) or True

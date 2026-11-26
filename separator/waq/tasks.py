@@ -44,8 +44,6 @@ COMMENT_LABELS = {
     classify.BOT: "спросил, не бот ли",
 }
 MEDIA_LABEL = "медиа, не расшифровано"
-# A lead with a flow: media is not a qualification, the lead keeps waiting.
-FLOW_MEDIA_COMMENT = "AI: медиа, не расшифровано · посмотреть вручную"
 NOT_LEAD_BUTTON_LABEL = "нажал кнопку «нет»"
 NOT_LEAD_TEXT_LABEL = "по тексту ответа: не оставлял заявку / ошибся номером / спам / не по делу"
 # Delivery of the confirmation (flow leads only).
@@ -75,6 +73,33 @@ REPLY_NOTES = {
     REPLY_CLOSED: "ответ клиенту не отправлен: диалог уже закрыт",
 }
 CLOSING_STATES = (WaqLead.STATE_QUALIFIED, WaqLead.STATE_NOT_LEAD, WaqLead.STATE_STOPPED)
+
+# A lead with a flow: a reply the bot did not understand (model UNSURE, media,
+# sticker, location, ...) gets one clarifying question with the template's
+# yes / no buttons; a second one goes to a person. The lead keeps waiting and
+# the deal is not moved either way.
+CLARIFY_COMMENT = "AI: не понял ответ · переспросил"
+CLARIFY_AGAIN_COMMENT = "AI: повторно не понял · посмотреть вручную"
+CLARIFY_OFF_COMMENT = "AI: не понял ответ · посмотреть вручную"
+CLARIFY_NOT_SENT_COMMENT = "AI: не понял ответ · переспрос не отправлен"
+CLARIFY_AGAIN_NOTICE = "AI: повторно не понял ответ"
+CLARIFY_SENT = "sent"
+CLARIFY_ALREADY = "already"  # asked before: never a second time
+CLARIFY_NOT_TEST_PHONE = "not_test_phone"
+CLARIFY_NOT_SENT_NOTES = {
+    REPLY_MANUAL_STOP: "ручной стоп",
+    REPLY_FAILED: "ошибка отправки",
+    REPLY_CLOSED: "диалог уже закрыт",
+    CLARIFY_NOT_TEST_PHONE: "номер не в списке тестовых",
+}
+# Interactive reply button title limit (Cloud API).
+BUTTON_TITLE_MAX = 20
+# Inbound types that are not an answer written by the customer: no clarify,
+# ignored as before (a reaction; Meta's system notices such as a number change).
+NOT_AN_ANSWER_TYPES = ("reaction", "system", "request_welcome")
+
+# Qualification in a flow with a responsible: the deal's contact gets him too.
+CONTACT_NOT_REASSIGNED = "контакт не переназначен"
 
 
 # --------------------------------------------------------------------------- send
@@ -356,7 +381,14 @@ def process_reply(lead_id, message):
 
     in_flow = flows.is_flow_lead(lead)
     is_qual = _qualifies(label, source, in_flow)
-    flow_media = in_flow and label == classify.QUAL and source == WaqLead.SOURCE_MEDIA
+    # A flow lead: media, an ignored type that is still the customer's message
+    # (sticker, location, contact, ...) and a model "not sure" are an unclear
+    # answer. An unavailable model is not: that stays an outage (alert).
+    unclear = in_flow and (
+        source == WaqLead.SOURCE_MEDIA
+        or (label == classify.IGNORED and message.get("type") not in NOT_AN_ANSWER_TYPES)
+        or (label == classify.UNSURE and llm_error_kind == "unsure")
+    )
 
     now = timezone.now()
     if label == classify.NOT_LEAD:
@@ -406,7 +438,7 @@ def process_reply(lead_id, message):
         if update:
             lead.save(update_fields=update)
 
-        if label == classify.IGNORED:
+        if label == classify.IGNORED and not unclear:
             return "ignored"
         if label == classify.UNSURE:
             WaqEvent.objects.create(
@@ -424,9 +456,12 @@ def process_reply(lead_id, message):
             if not is_stop:
                 # Before any external call: a crash later must not skip the autostop.
                 _autostop_if_needed(locked_cfg, now)
-        # WHO / COMPANY (and BOT / media in a flow): the lead keeps waiting.
+        # WHO / COMPANY (and BOT / an unclear answer in a flow): the lead keeps waiting.
 
     cfg = WaqSettings.load()
+
+    if unclear:
+        return _handle_unclear(cfg, lead)
 
     if label == classify.UNSURE:
         _timeline_comment(cfg, lead, "AI: не классифицировано")
@@ -440,8 +475,7 @@ def process_reply(lead_id, message):
     #    about templates; the customer wrote to us first). The closing reply
     #    belongs to the state this message set; WHO/COMPANY only while waiting.
     closing_state = lead.state if lead.state in CLOSING_STATES else None
-    # Media in a flow: nothing goes to the customer, an operator looks at it.
-    reply = "" if flow_media else (_reply_text(cfg, lead, label) or "").strip()
+    reply = (_reply_text(cfg, lead, label) or "").strip()
     reply_status = _send_reply(lead.id, reply, closing_state) if reply else REPLY_EMPTY
     # 2. The operator sees every message the bot actually sent.
     if reply_status == REPLY_SENT:
@@ -450,11 +484,9 @@ def process_reply(lead_id, message):
     # 3. Deal: stage/responsible only for a qualified lead; a timeline comment
     #    for every outcome (Bitrix actions run even under the manual stop).
     if is_qual:
-        _update_deal(cfg, lead)
+        contact_note = _update_deal(cfg, lead)
         detail = MEDIA_LABEL if source == WaqLead.SOURCE_MEDIA else COMMENT_LABELS[label]
-        parts = ["AI: КВАЛ", detail, lead.project or "", lead.form_type or ""]
-    elif flow_media:
-        parts = [FLOW_MEDIA_COMMENT]
+        parts = ["AI: КВАЛ", detail, lead.project or "", lead.form_type or "", contact_note]
     elif label == classify.BOT:
         # Only in a flow: answered, but not a qualification.
         parts = ["AI: " + COMMENT_LABELS[label], lead.project or "", lead.form_type or ""]
@@ -474,13 +506,59 @@ def process_reply(lead_id, message):
 
     if is_qual:
         return "qualified"
-    if flow_media:
-        return "media"
     if label == classify.NOT_LEAD:
         return "not_lead"
     if label == classify.STOP:
         return "stopped"
     return label.lower()
+
+
+def _clarify_buttons(cfg):
+    """(yes, no) titles of the clarify buttons: the first configured text of
+    the template's buttons (button_yes_texts / button_no_texts), or None if
+    either is missing or too long for an interactive button."""
+    titles = []
+    for texts in (cfg.button_yes_texts, cfg.button_no_texts):
+        first = next((line.strip() for line in str(texts or "").splitlines() if line.strip()), "")
+        if not first or len(first) > BUTTON_TITLE_MAX:
+            return None
+        titles.append(first)
+    return tuple(titles)
+
+
+def _handle_unclear(cfg, lead):
+    """A flow lead's reply the bot did not understand. First time: one
+    clarifying question with the yes / no buttons (if configured). Second time,
+    or nothing to ask with: nothing to the customer, a person looks at it.
+    The lead keeps waiting, the deal is not moved."""
+    effective = flows.effective(cfg, lead)
+    text = ""
+    if lead.clarify_sent_at is not None:
+        status = CLARIFY_ALREADY
+    else:
+        project = (lead.project or "").strip() or effective.project_fallback
+        text = (effective.reply_clarify or "").replace("{{1}}", project).strip()
+        buttons = _clarify_buttons(cfg) if text else None
+        if text and buttons is None:
+            _record_failure(lead, WaqEvent.KIND_MISCONFIGURED, "clarify: no usable button texts (max 20 chars)")
+        if not text or buttons is None:
+            _timeline_comment(cfg, lead, CLARIFY_OFF_COMMENT)
+            return "unclear"
+        status = _send_clarify(lead.id, text, buttons)
+
+    if status == CLARIFY_SENT:
+        _show_in_open_line(cfg, lead, text)
+        _timeline_comment(cfg, lead, CLARIFY_COMMENT)
+        return "clarified"
+    if status == CLARIFY_ALREADY:
+        _timeline_comment(cfg, lead, CLARIFY_AGAIN_COMMENT)
+        project_name = (lead.project or "").strip() or "—"
+        notify.notify(lead, notify.KIND_UNCLEAR, f"{CLARIFY_AGAIN_NOTICE} · {project_name}")
+        return "unclear_again"
+    _timeline_comment(cfg, lead, f"{CLARIFY_NOT_SENT_COMMENT}: {CLARIFY_NOT_SENT_NOTES[status]}")
+    if status == REPLY_FAILED:
+        alerts.send_alert(f"clarify not sent (deal {lead.deal_id}): send error, see the reply_error event")
+    return "unclear"
 
 
 # ------------------------------------------------------------- reply side effects
@@ -533,6 +611,59 @@ def _send_reply(lead_id, text, closing_state=None):
             return REPLY_FAILED
 
 
+def _send_clarify(lead_id, text, buttons):
+    """The clarifying question: one interactive message with the yes / no
+    buttons (same payloads as the template's quick replies), sent right after
+    the customer's message, so the 24 h window is open.
+
+    Under the lead's row lock: asked at most once per lead (clarify_sent_at is
+    set only after Meta accepted it), only while the lead still waits, only
+    under the flow's switch and test numbers. One attempt, never retried here.
+    """
+    yes_title, no_title = buttons
+    with transaction.atomic():
+        lead = WaqLead.objects.select_for_update().get(pk=lead_id)
+        if lead.clarify_sent_at is not None:
+            return CLARIFY_ALREADY
+        if not lead.awaits_reply():
+            return REPLY_CLOSED
+        cfg = WaqSettings.objects.select_related("phone", "phone__waba").get(pk=WaqSettings.SINGLETON_PK)
+        effective = flows.effective(cfg, lead)
+        if not effective.enabled:
+            _record_failure(lead, WaqEvent.KIND_REPLY_ERROR, "clarify suppressed: manual stop")
+            return REPLY_MANUAL_STOP
+        if not effective.allows_phone(lead.phone):
+            _record_failure(lead, WaqEvent.KIND_REPLY_ERROR, "clarify suppressed: not a test number")
+            return CLARIFY_NOT_TEST_PHONE
+        if cfg.phone is None or not cfg.phone.phone_id or not cfg.phone.waba_id:
+            _record_failure(lead, WaqEvent.KIND_REPLY_ERROR, "clarify: no sender phone")
+            return REPLY_FAILED
+        payload = {
+            "messaging_product": "whatsapp",
+            "to": lead.phone.lstrip("+"),
+            "type": "interactive",
+            "interactive": {
+                "type": "button",
+                "body": {"text": text},
+                "action": {
+                    "buttons": [
+                        {"type": "reply", "reply": {"id": classify.PAYLOAD_YES, "title": yes_title}},
+                        {"type": "reply", "reply": {"id": classify.PAYLOAD_NO, "title": no_title}},
+                    ]
+                },
+            },
+        }
+        try:
+            post_message(cfg.phone, payload)
+        except Exception as exc:
+            logger.error("waq: clarify failed for deal %s: %s", lead.deal_id, exc)
+            _record_failure(lead, WaqEvent.KIND_REPLY_ERROR, f"clarify: {exc}")
+            return REPLY_FAILED
+        lead.clarify_sent_at = timezone.now()
+        lead.save(update_fields=["clarify_sent_at"])
+        return CLARIFY_SENT
+
+
 def _app_instance(cfg):
     from separator.bitrix import utils as bitrix_utils
 
@@ -562,8 +693,14 @@ def _show_in_open_line(cfg, lead, text):
 
 
 def _update_deal(cfg, lead):
-    # A lead with a flow: stage and responsible from the flow only; an empty
-    # responsible there leaves the deal's responsible as it is.
+    """Stage and responsible of a qualified lead's deal, in one crm.deal.update.
+
+    A lead with a flow: stage and responsible from the flow only; an empty
+    responsible there leaves the deal's (and the contact's) responsible as it
+    is. A flow responsible goes to the deal's contact first, then to the deal
+    (a Bitrix robot on the stage must already see the new responsible). Returns
+    CONTACT_NOT_REASSIGNED for the deal comment when that part failed, else "".
+    """
     effective = flows.effective(cfg, lead)
     fields = {}
     if effective.qualified_stage_id:
@@ -571,17 +708,49 @@ def _update_deal(cfg, lead):
     if effective.responsible_user_id:
         fields["ASSIGNED_BY_ID"] = effective.responsible_user_id
     if not fields:
-        return
+        return ""
+    reassign_contact = effective.in_flow and bool(effective.responsible_user_id)
+    contact_done = False
     try:
         from separator.bitrix.crest import call_method
 
         appinstance = _app_instance(cfg)
         if appinstance is None:
             raise Exception("no Bitrix app instance for the sender line")
+        if reassign_contact:
+            # The deal is updated whatever happens to the contact.
+            contact_done = _reassign_contact(call_method, appinstance, lead, effective.responsible_user_id)
         call_method(appinstance, "crm.deal.update", {"id": lead.deal_id, "fields": fields})
     except Exception as exc:
         logger.error("waq: crm.deal.update failed for deal %s: %s", lead.deal_id, exc)
         _record_failure(lead, WaqEvent.KIND_BITRIX_ERROR, f"crm.deal.update: {exc}")
+    return CONTACT_NOT_REASSIGNED if reassign_contact and not contact_done else ""
+
+
+def _reassign_contact(call_method, appinstance, lead, user_id):
+    """crm.deal.get -> CONTACT_ID -> crm.contact.update ASSIGNED_BY_ID.
+    True on success. A deal without a contact or any failure: an alert (and a
+    bitrix_error event for a failed call), False. Never raises."""
+    step = "crm.deal.get"
+    try:
+        deal = call_method(appinstance, "crm.deal.get", {"id": lead.deal_id})
+        result = deal.get("result") if isinstance(deal, dict) else None
+        contact_id = result.get("CONTACT_ID") if isinstance(result, dict) else None
+        if contact_id in (None, "", "0", 0):
+            alerts.send_alert(f"contact not reassigned (deal {lead.deal_id}): the deal has no contact")
+            return False
+        step = "crm.contact.update"
+        answer = call_method(
+            appinstance, "crm.contact.update", {"id": contact_id, "fields": {"ASSIGNED_BY_ID": user_id}}
+        )
+        if not (isinstance(answer, dict) and answer.get("result")):
+            raise Exception(f"unexpected answer: {str(answer)[:300]}")
+        return True
+    except Exception as exc:
+        logger.error("waq: %s failed for deal %s: %s", step, lead.deal_id, exc)
+        _record_failure(lead, WaqEvent.KIND_BITRIX_ERROR, f"{step}: {exc}")
+        alerts.send_alert(f"contact not reassigned (deal {lead.deal_id}): {step} failed")
+        return False
 
 
 def _timeline_comment(cfg, lead, comment):

@@ -81,6 +81,7 @@ class WaqFlowAdmin(admin.ModelAdmin):
                     "reply_stop",
                     "reply_who",
                     "reply_company",
+                    "reply_clarify",
                 )
             },
         ),

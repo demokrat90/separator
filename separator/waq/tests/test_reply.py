@@ -42,12 +42,28 @@ def bot(cfg, graph, alerts_sent, monkeypatch, settings):
     from separator.bitrix import crest
     from separator.bitrix import tasks as bitrix_tasks
 
-    monkeypatch.setattr(
-        crest, "call_method", lambda app, method, data=None, **kw: bitrix_calls.append((method, data)) or {"result": True}
-    )
+    # crm.deal.get answers with `deal`; a method listed in `failing` raises.
+    deal = {"CONTACT_ID": "501"}
+    failing = set()
+
+    def fake_call_method(app, method, data=None, **kw):
+        bitrix_calls.append((method, data))
+        if method in failing:
+            raise Exception(f"{method}: test failure")
+        if method == "crm.deal.get":
+            return {"result": dict(deal)}
+        return {"result": True}
+
+    monkeypatch.setattr(crest, "call_method", fake_call_method)
     monkeypatch.setattr(bitrix_tasks.send_messages, "apply_async", lambda *a, **kw: open_line.append(kw))
     return SimpleNamespace(
-        cfg=cfg, graph=graph, alerts=alerts_sent, bitrix=bitrix_calls, open_line=open_line
+        cfg=cfg,
+        graph=graph,
+        alerts=alerts_sent,
+        bitrix=bitrix_calls,
+        open_line=open_line,
+        deal=deal,
+        failing=failing,
     )
 
 
@@ -815,7 +831,12 @@ def flow(bot):
     """A flow with its own texts, stage and responsible; the global ones stay set."""
     from .conftest import make_flow
 
+    # The template's button labels (fictional), first line = the label.
+    bot.cfg.button_yes_texts = "Test Yes Label\nyes"
+    bot.cfg.button_no_texts = "Test No Label"
+    bot.cfg.save()
     return make_flow(
+        reply_clarify="FLOW-CLARIFY {{1}}",
         project_fallback="Flow Project Fallback",
         qualified_stage_id="C1:FLOW_STAGE",
         responsible_user_id=5,
@@ -897,19 +918,18 @@ def test_flow_bot_question_then_yes_still_qualifies(bot, flow, llm):
     assert len(deal_updates(bot)) == 1
 
 
-@pytest.mark.parametrize("mtype", ["audio", "image", "video", "document"])
-def test_flow_media_keeps_waiting_and_sends_nothing(bot, flow, llm, mtype):
+@pytest.mark.parametrize("mtype", ["audio", "voice", "image", "video", "document"])
+def test_flow_media_gets_the_clarify_and_no_deal_change(bot, flow, llm, mtype):
     lead = flow_waiting_lead(flow)
-    assert tasks.process_reply(lead.id, {"id": f"wamid.FM-{mtype}", "type": mtype}) == "media"
+    assert tasks.process_reply(lead.id, {"id": f"wamid.FM-{mtype}", "type": mtype}) == "clarified"
     lead.refresh_from_db()
     assert lead.state == WaqLead.STATE_CONFIRMATION_SENT
     assert lead.replied_at is not None
+    assert lead.clarify_sent_at is not None
     assert llm.seen == []
-    assert bot.graph.calls == []
-    assert bot.open_line == []
-    assert bot.bitrix == [
-        ("crm.timeline.comment.add", comment_payload(lead, "AI: медиа, не расшифровано · посмотреть вручную"))
-    ]
+    assert [call["payload"]["type"] for call in bot.graph.calls] == ["interactive"]
+    assert deal_updates(bot) == []
+    assert bot.bitrix == [("crm.timeline.comment.add", comment_payload(lead, "AI: не понял ответ · переспросил"))]
 
 
 @pytest.mark.parametrize(
@@ -1005,3 +1025,292 @@ def test_lead_without_a_flow_is_unchanged_when_flows_exist(bot, flow, llm, messa
     assert sent_texts(bot.graph) == [text]
     assert deal_updates(bot) == [{"id": lead.deal_id, "fields": {"STAGE_ID": "C0:TEST_STAGE", "ASSIGNED_BY_ID": 77}}]
     assert bot.bitrix[-1][1]["fields"]["COMMENT"].startswith("AI: КВАЛ · " + comment_part)
+
+
+# --------------------------------------------------------- one clarify (flow only)
+
+CLARIFY_COMMENT = "AI: не понял ответ · переспросил"
+CLARIFY_AGAIN_COMMENT = "AI: повторно не понял · посмотреть вручную"
+CLARIFY_OFF_COMMENT = "AI: не понял ответ · посмотреть вручную"
+
+
+@pytest.fixture()
+def notified(monkeypatch):
+    from separator.waq import notify
+
+    sent = []
+    monkeypatch.setattr(notify, "notify", lambda lead, kind, text: sent.append((lead.deal_id, kind, text)))
+    return sent
+
+
+def comments_of(bot):
+    return [data["fields"]["COMMENT"] for method, data in bot.bitrix if method == "crm.timeline.comment.add"]
+
+
+def interactive_tap(payload, title, message_id="wamid.I1"):
+    """A tap on a button of our interactive message, as slimmed by the hook."""
+    return {"id": message_id, "type": "interactive", "text": title, "payload": payload}
+
+
+def test_flow_unsure_text_gets_one_clarify_with_the_template_buttons(bot, flow, llm, notified):
+    llm.label = classify.UNSURE
+    lead = flow_waiting_lead(flow)
+    assert tasks.process_reply(lead.id, text_message("hmm maybe")) == "clarified"
+
+    assert bot.graph.calls == [
+        {
+            "endpoint": "test-phone-id-1/messages",
+            "method": "post",
+            "payload": {
+                "messaging_product": "whatsapp",
+                "to": CUSTOMER.lstrip("+"),
+                "type": "interactive",
+                "interactive": {
+                    "type": "button",
+                    "body": {"text": "FLOW-CLARIFY Test Project"},
+                    "action": {
+                        "buttons": [
+                            {"type": "reply", "reply": {"id": "waq:yes", "title": "Test Yes Label"}},
+                            {"type": "reply", "reply": {"id": "waq:no", "title": "Test No Label"}},
+                        ]
+                    },
+                },
+            },
+        }
+    ]
+    lead.refresh_from_db()
+    assert lead.state == WaqLead.STATE_CONFIRMATION_SENT
+    assert lead.clarify_sent_at is not None
+    assert deal_updates(bot) == []
+    assert bot.bitrix == [("crm.timeline.comment.add", comment_payload(lead, CLARIFY_COMMENT))]
+    # The operator sees the clarify in the open line, like every other bot reply.
+    assert bot.open_line[0]["args"][1:3] == [CUSTOMER, "FLOW-CLARIFY Test Project"]
+    assert bot.open_line[0]["countdown"] == 20 and bot.open_line[0]["kwargs"] == {"manager_id": 0}
+    # A model "not sure" in a flow is handled, not an outage: no alert, no notification.
+    assert bot.alerts == []
+    assert notified == []
+
+
+def test_flow_clarify_uses_the_flow_project_fallback(bot, flow, llm):
+    llm.label = classify.UNSURE
+    lead = flow_waiting_lead(flow, project="")
+    tasks.process_reply(lead.id, text_message("hmm"))
+    assert bot.graph.calls[0]["payload"]["interactive"]["body"] == {"text": "FLOW-CLARIFY Flow Project Fallback"}
+
+
+@pytest.mark.parametrize("mtype", ["sticker", "location", "contacts", "unsupported"])
+def test_flow_ignored_types_get_the_clarify(bot, flow, llm, mtype):
+    lead = flow_waiting_lead(flow)
+    assert tasks.process_reply(lead.id, {"id": f"wamid.IG-{mtype}", "type": mtype}) == "clarified"
+    assert llm.seen == []
+    assert len(bot.graph.calls) == 1
+    assert comments_of(bot) == [CLARIFY_COMMENT]
+
+
+def test_flow_reaction_is_not_an_answer_and_gets_no_clarify(bot, flow, llm):
+    lead = flow_waiting_lead(flow)
+    assert tasks.process_reply(lead.id, {"id": "wamid.R1", "type": "reaction"}) == "ignored"
+    lead.refresh_from_db()
+    assert lead.clarify_sent_at is None
+    assert bot.graph.calls == [] and bot.bitrix == []
+
+
+def test_flow_second_unclear_reply_sends_nothing_and_asks_a_person(bot, flow, llm, notified):
+    llm.label = classify.UNSURE
+    lead = flow_waiting_lead(flow)
+    assert tasks.process_reply(lead.id, text_message("hmm", message_id="wamid.U1")) == "clarified"
+    assert tasks.process_reply(lead.id, {"id": "wamid.U2", "type": "image"}) == "unclear_again"
+
+    assert len(bot.graph.calls) == 1
+    assert len(bot.open_line) == 1
+    lead.refresh_from_db()
+    assert lead.state == WaqLead.STATE_CONFIRMATION_SENT
+    assert deal_updates(bot) == []
+    assert comments_of(bot) == [CLARIFY_COMMENT, CLARIFY_AGAIN_COMMENT]
+    assert notified == [(lead.deal_id, "unclear", "AI: повторно не понял ответ · Test Project")]
+
+
+def test_flow_clarify_already_sent_is_never_repeated(bot, flow, llm, notified):
+    llm.label = classify.UNSURE
+    lead = flow_waiting_lead(flow, clarify_sent_at=timezone.now() - timedelta(minutes=5))
+    assert tasks.process_reply(lead.id, text_message("hmm")) == "unclear_again"
+    assert bot.graph.calls == [] and bot.open_line == []
+    assert comments_of(bot) == [CLARIFY_AGAIN_COMMENT]
+    assert len(notified) == 1
+
+
+def test_flow_without_a_clarify_text_sends_nothing(bot, flow, llm, notified):
+    flow.reply_clarify = ""
+    flow.save()
+    llm.label = classify.UNSURE
+    lead = flow_waiting_lead(flow)
+    assert tasks.process_reply(lead.id, text_message("hmm")) == "unclear"
+    assert bot.graph.calls == [] and bot.open_line == []
+    lead.refresh_from_db()
+    assert lead.clarify_sent_at is None
+    assert comments_of(bot) == [CLARIFY_OFF_COMMENT]
+    assert notified == []
+
+
+@pytest.mark.parametrize(
+    "yes_texts, no_texts",
+    [("", "Test No Label"), ("Test Yes Label", ""), ("A label longer than twenty", "Test No Label")],
+)
+def test_flow_clarify_without_usable_button_labels_is_not_sent(bot, flow, llm, yes_texts, no_texts):
+    bot.cfg.button_yes_texts = yes_texts
+    bot.cfg.button_no_texts = no_texts
+    bot.cfg.save()
+    llm.label = classify.UNSURE
+    lead = flow_waiting_lead(flow)
+    assert tasks.process_reply(lead.id, text_message("hmm")) == "unclear"
+    assert bot.graph.calls == []
+    assert comments_of(bot) == [CLARIFY_OFF_COMMENT]
+    assert WaqEvent.objects.filter(kind=WaqEvent.KIND_MISCONFIGURED).count() == 1
+
+
+@pytest.mark.parametrize(
+    "payload, title, result, state, stage_moved",
+    [
+        ("waq:yes", "Test Yes Label", "qualified", WaqLead.STATE_QUALIFIED, True),
+        ("waq:no", "Test No Label", "not_lead", WaqLead.STATE_NOT_LEAD, False),
+    ],
+)
+def test_flow_tap_on_the_clarify_buttons_works_like_the_template_buttons(
+    bot, flow, llm, payload, title, result, state, stage_moved
+):
+    llm.label = classify.UNSURE
+    lead = flow_waiting_lead(flow)
+    tasks.process_reply(lead.id, text_message("hmm"))
+    assert tasks.process_reply(lead.id, interactive_tap(payload, title)) == result
+    lead.refresh_from_db()
+    assert lead.state == state
+    assert lead.outcome_source == "button"
+    assert len(llm.seen) == 1  # the tap never goes to the model
+    assert (len(deal_updates(bot)) == 1) is stage_moved
+
+
+def test_flow_claude_unavailable_sends_no_clarify(bot, flow):
+    # No ANTHROPIC_API_KEY: an outage, not an unclear reply.
+    lead = flow_waiting_lead(flow)
+    assert tasks.process_reply(lead.id, text_message("hello")) == "unclassified"
+    assert bot.graph.calls == []
+    lead.refresh_from_db()
+    assert lead.clarify_sent_at is None
+    assert comments_of(bot) == ["AI: не классифицировано"]
+    assert len(bot.alerts) == 1
+
+
+def test_flow_clarify_send_failure_is_recorded_alerted_and_not_retried(bot, flow, llm, notified):
+    bot.graph.error = "test graph failure"
+    llm.label = classify.UNSURE
+    lead = flow_waiting_lead(flow)
+    assert tasks.process_reply(lead.id, text_message("hmm")) == "unclear"
+    assert len(bot.graph.calls) == 1  # one attempt, no retry
+    lead.refresh_from_db()
+    assert lead.clarify_sent_at is None
+    assert bot.open_line == []
+    assert comments_of(bot) == ["AI: не понял ответ · переспрос не отправлен: ошибка отправки"]
+    assert WaqEvent.objects.filter(kind=WaqEvent.KIND_REPLY_ERROR).count() == 1
+    assert len(bot.alerts) == 1
+    assert str(lead.deal_id) in bot.alerts[0]
+    assert notified == []
+
+
+def test_flow_clarify_follows_the_flow_switch(bot, flow, llm):
+    flow.enabled = False
+    flow.save()
+    llm.label = classify.UNSURE
+    lead = flow_waiting_lead(flow)
+    assert tasks.process_reply(lead.id, text_message("hmm")) == "unclear"
+    assert bot.graph.calls == []
+    lead.refresh_from_db()
+    assert lead.clarify_sent_at is None
+    assert comments_of(bot) == ["AI: не понял ответ · переспрос не отправлен: ручной стоп"]
+
+
+def test_flow_clarify_goes_only_to_the_test_numbers(bot, flow, llm):
+    flow.test_phones = "+15550100009"
+    flow.save()
+    llm.label = classify.UNSURE
+    lead = flow_waiting_lead(flow)
+    assert tasks.process_reply(lead.id, text_message("hmm")) == "unclear"
+    assert bot.graph.calls == []
+    assert comments_of(bot) == ["AI: не понял ответ · переспрос не отправлен: номер не в списке тестовых"]
+
+    flow.test_phones = CUSTOMER
+    flow.save()
+    other = flow_waiting_lead(flow, phone=CUSTOMER, deal_id=lead.deal_id + 500000)
+    assert tasks.process_reply(other.id, text_message("hmm", message_id="wamid.T2")) == "clarified"
+
+
+@pytest.mark.parametrize(
+    "message, label, result",
+    [
+        (text_message("hmm"), classify.UNSURE, "unclassified"),
+        ({"id": "wamid.ST", "type": "sticker"}, None, "ignored"),
+    ],
+)
+def test_lead_without_a_flow_never_gets_a_clarify(bot, flow, llm, message, label, result):
+    if label:
+        llm.label = label
+    lead = waiting_lead()
+    assert tasks.process_reply(lead.id, message) == result
+    assert bot.graph.calls == []
+    lead.refresh_from_db()
+    assert lead.clarify_sent_at is None
+
+
+# ------------------------------------------ responsible after the qualification
+
+
+def bitrix_methods(bot):
+    return [method for method, _ in bot.bitrix]
+
+
+def test_flow_qual_reassigns_the_contact_before_the_deal(bot, flow):
+    lead = flow_waiting_lead(flow)
+    assert tasks.process_reply(lead.id, button("waq:yes")) == "qualified"
+    assert bitrix_methods(bot) == ["crm.deal.get", "crm.contact.update", "crm.deal.update", "crm.timeline.comment.add"]
+    assert bot.bitrix[0][1] == {"id": lead.deal_id}
+    assert bot.bitrix[1][1] == {"id": "501", "fields": {"ASSIGNED_BY_ID": 5}}
+    # One deal update: the stage and the responsible together.
+    assert deal_updates(bot) == [{"id": lead.deal_id, "fields": {"STAGE_ID": "C1:FLOW_STAGE", "ASSIGNED_BY_ID": 5}}]
+    assert comments_of(bot) == ["AI: КВАЛ · подтвердил заявку · Test Project · test_form"]
+    assert bot.alerts == []
+
+
+@pytest.mark.parametrize("contact_id", [None, "0", ""])
+def test_flow_deal_without_a_contact_is_still_updated(bot, flow, contact_id):
+    bot.deal["CONTACT_ID"] = contact_id
+    lead = flow_waiting_lead(flow)
+    tasks.process_reply(lead.id, button("waq:yes"))
+    assert "crm.contact.update" not in bitrix_methods(bot)
+    assert deal_updates(bot) == [{"id": lead.deal_id, "fields": {"STAGE_ID": "C1:FLOW_STAGE", "ASSIGNED_BY_ID": 5}}]
+    assert comments_of(bot) == ["AI: КВАЛ · подтвердил заявку · Test Project · test_form · контакт не переназначен"]
+    assert len(bot.alerts) == 1 and str(lead.deal_id) in bot.alerts[0]
+
+
+@pytest.mark.parametrize("failing_method", ["crm.contact.update", "crm.deal.get"])
+def test_flow_contact_failure_still_updates_the_deal(bot, flow, failing_method):
+    bot.failing.add(failing_method)
+    lead = flow_waiting_lead(flow)
+    assert tasks.process_reply(lead.id, button("waq:yes")) == "qualified"
+    assert deal_updates(bot) == [{"id": lead.deal_id, "fields": {"STAGE_ID": "C1:FLOW_STAGE", "ASSIGNED_BY_ID": 5}}]
+    assert comments_of(bot)[-1].endswith(" · контакт не переназначен")
+    assert len(bot.alerts) == 1
+    assert WaqEvent.objects.filter(kind=WaqEvent.KIND_BITRIX_ERROR).count() == 1
+
+
+def test_flow_without_a_responsible_leaves_the_contact_alone(bot, flow):
+    flow.responsible_user_id = None
+    flow.save()
+    lead = flow_waiting_lead(flow)
+    tasks.process_reply(lead.id, button("waq:yes"))
+    assert bitrix_methods(bot) == ["crm.deal.update", "crm.timeline.comment.add"]
+    assert comments_of(bot) == ["AI: КВАЛ · подтвердил заявку · Test Project · test_form"]
+
+
+def test_lead_without_a_flow_never_touches_the_contact(bot, flow):
+    lead = waiting_lead()
+    tasks.process_reply(lead.id, button("waq:yes"))
+    assert bitrix_methods(bot) == ["crm.deal.update", "crm.timeline.comment.add"]

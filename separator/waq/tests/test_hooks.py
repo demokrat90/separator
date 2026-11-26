@@ -102,6 +102,28 @@ def test_button_reply_is_slimmed(cfg, queued):
     assert message["payload"] == "waq:yes"
 
 
+def test_tap_on_an_interactive_button_is_slimmed_like_a_template_button(cfg, queued):
+    from separator.waq import classify
+
+    waiting_lead()
+    value = inbound()
+    value["messages"][0] = {
+        "id": "wamid.IN3",
+        "from": CUSTOMER.lstrip("+"),
+        "type": "interactive",
+        "interactive": {"type": "button_reply", "button_reply": {"id": "waq:no", "title": "Test Button Label"}},
+        "context": {"id": "wamid.OUT"},
+    }
+    hooks.handle_inbound_value(value, cfg.phone)
+    message = queued[0]["args"][1]
+    assert message["type"] == "interactive"
+    assert message["text"] == "Test Button Label"
+    assert message["payload"] == "waq:no"
+    # Same class and source as the template's "no" button.
+    assert classify.classify_local(message) == (classify.NOT_LEAD, "button")
+    assert classify.classify_local({**message, "payload": "waq:yes"}) == (classify.QUAL, "button")
+
+
 def test_exception_inside_the_hook_never_escapes(cfg, monkeypatch):
     def boom(*args, **kwargs):
         raise RuntimeError("database is gone")

@@ -119,6 +119,9 @@ class WaqFlow(models.Model):
     reply_stop = models.TextField(blank=True, default="")
     reply_who = models.TextField(blank=True, default="", help_text="{{1}} is replaced with the project")
     reply_company = models.TextField(blank=True, default="")
+    # One clarifying question (with the template's yes / no buttons) after a
+    # reply the bot did not understand. Empty = not asked.
+    reply_clarify = models.TextField(blank=True, default="", help_text="{{1}} is replaced with the project")
 
     test_phones = models.TextField(
         blank=True,
@@ -246,6 +249,9 @@ class WaqLead(models.Model):
     failed_at = models.DateTimeField(null=True, blank=True)
     # When the "not delivered yet" notice went out (a flow lead, once).
     undelivered_noticed_at = models.DateTimeField(null=True, blank=True)
+    # When the clarifying question was sent (a flow lead, at most once; set
+    # only after Meta accepted it).
+    clarify_sent_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         indexes = [models.Index(fields=["phone", "state"], name="waq_lead_phone_state")]

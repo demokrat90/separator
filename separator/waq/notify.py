@@ -21,6 +21,7 @@ logger = logging.getLogger("django")
 KIND_FAILED = "failed"
 KIND_UNDELIVERED = "undelivered"
 KIND_QUESTION = "question"
+KIND_UNCLEAR = "unclear"
 
 QUESTION_MAX = 1000
 

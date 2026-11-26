@@ -21,6 +21,7 @@ REPLY_FIELDS = (
     "reply_stop",
     "reply_who",
     "reply_company",
+    "reply_clarify",
 )
 
 
@@ -38,6 +39,8 @@ class Effective:
     reply_stop: str
     reply_who: str
     reply_company: str
+    # Flow only (WaqSettings has no such text): the clarifying question.
+    reply_clarify: str
     # Normalized E.164 numbers; empty = no test restriction.
     test_phones: tuple = ()
 
