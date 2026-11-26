@@ -2,12 +2,14 @@
 
 Channels, each only if set on the flow:
   - Bitrix: im.notify.system.add to flow.notify_bitrix_user_id;
-  - Telegram (flow.notify_telegram): flow.notify_telegram_chat_id, or the
-    global alert chat when that is empty.
+  - Telegram (flow.notify_telegram): flow.notify_telegram_chat_id only. Empty
+    = no Telegram (a notify_error "no chat"); the global alert chat is for
+    technical alerts and never gets a flow notification.
 
 The text may carry the customer's name, number and question: it is never
 logged and never stored in WaqEvent. A failing channel is recorded as a
-notify_error event (no text) and never breaks the caller. Runs on the waq
+notify_error event (the exception type and HTTP status only, never its text:
+a failed Bitrix call carries the request) and never breaks the caller. Runs on the waq
 worker only (HTTP calls), never on the webhook path.
 """
 
@@ -66,7 +68,7 @@ def notify(lead, kind, text):
         url = deal_url(cfg, lead)
         message = f"{text}\nСделка {lead.deal_id}" + (f": {url}" if url else "")
     except Exception as exc:
-        _failed(lead, kind, "setup", exc)
+        _failed(lead, kind, "setup", alerts.error_brief(exc))
         return
 
     if wants_bitrix:
@@ -77,28 +79,34 @@ def notify(lead, kind, text):
 
             appinstance = tasks._app_instance(cfg)
             if appinstance is None:
-                raise Exception("no Bitrix app instance for the sender line")
-            call_method(
-                appinstance,
-                "im.notify.system.add",
-                {"USER_ID": flow.notify_bitrix_user_id, "MESSAGE": message},
-            )
+                _failed(lead, kind, "bitrix", "no Bitrix app instance for the sender line")
+            else:
+                call_method(
+                    appinstance,
+                    "im.notify.system.add",
+                    {"USER_ID": flow.notify_bitrix_user_id, "MESSAGE": message},
+                )
         except Exception as exc:
-            _failed(lead, kind, "bitrix", exc)
+            # crest.call_method puts the request (our message) into the
+            # exception text: only its type and HTTP status are kept.
+            _failed(lead, kind, "bitrix", alerts.error_brief(exc))
 
     if wants_telegram:
+        chat_id = (flow.notify_telegram_chat_id or "").strip()
+        if not chat_id:
+            # Never the global alert chat: it is not meant for customer data.
+            _failed(lead, kind, "telegram", "no chat")
+            return
         try:
-            chat_id = (flow.notify_telegram_chat_id or "").strip() or None
             if not alerts.send_to_chat(message, chat_id):
-                raise Exception("telegram did not accept the notification")
+                _failed(lead, kind, "telegram", "telegram did not accept the notification")
         except Exception as exc:
-            _failed(lead, kind, "telegram", exc)
+            _failed(lead, kind, "telegram", alerts.error_brief(exc))
 
 
-def _failed(lead, kind, channel, exc):
-    # The exception text of these calls never contains our message; still,
-    # keep it short and never add the notification text itself.
-    error = f"{type(exc).__name__}: {str(exc)[:300]}"
+def _failed(lead, kind, channel, error):
+    # `error` is a fixed reason or alerts.error_brief(): never an exception
+    # text and never the notification text itself.
     logger.error("waq: %s notification (%s) failed for deal %s: %s", kind, channel, lead.deal_id, error)
     try:
         WaqEvent.objects.create(
@@ -107,4 +115,4 @@ def _failed(lead, kind, channel, exc):
             data={"deal_id": lead.deal_id, "kind": kind, "channel": channel, "error": error},
         )
     except Exception as record_exc:
-        logger.error("waq: could not record a notify error: %s", record_exc)
+        logger.error("waq: could not record a notify error: %s", type(record_exc).__name__)

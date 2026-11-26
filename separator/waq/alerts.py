@@ -3,10 +3,11 @@ template status, LLM unavailable). Never raises; no token or chat = log only.
 
 Alert texts carry deal ids, never customer phone numbers or names. The flow
 notifications (notify.py) may carry them and go through send_to_chat(), which
-never logs the text.
+never logs the text and never falls back to the alert chat.
 """
 
 import logging
+import re
 
 import requests
 from django.conf import settings
@@ -19,17 +20,45 @@ TIMEOUT_SECONDS = 10
 MAX_TEXT = 3500
 
 
+# separator.bitrix.crest.call_method: "Failed to call bitrix: <domain> status <code>, response: ..."
+_CREST_STATUS = re.compile(r"^Failed to call bitrix: \S+ status (\d{3}),")
+
+
+def error_brief(exc):
+    """The exception type and, if known, the HTTP status - nothing else.
+
+    The text of a failed Bitrix / Telegram call may carry the request itself
+    (crest.call_method appends the data: a customer's question, name, number),
+    so it is never logged or stored by the flow code.
+    """
+    status = None
+    for candidate in (exc, getattr(exc, "__cause__", None)):
+        code = getattr(getattr(candidate, "response", None), "status_code", None)
+        if isinstance(code, int):
+            status = code
+            break
+    if status is None:
+        match = _CREST_STATUS.match(str(exc))
+        status = int(match.group(1)) if match else None
+    name = type(exc).__name__
+    return f"{name} (HTTP {status})" if status else name
+
+
 def send_alert(text):
     """Send now. Returns True only if Telegram accepted the message."""
     return _send(text, None, log_text=True)
 
 
 def send_to_chat(text, chat_id=None, log_text=False):
-    """A flow notification: to `chat_id`, or to the alert chat when it is empty.
+    """A flow notification: to `chat_id` only - never to the alert chat (an
+    empty chat_id = not sent, False).
 
     The text may carry a customer's name, number and question: it is never
     logged (log_text=False). Never raises; True only if Telegram accepted it.
     """
+    if not (chat_id or "").strip():
+        logger.warning("waq notification: no chat given, not sent")
+        return False
     return _send(text, chat_id, log_text=log_text)
 
 

@@ -1314,3 +1314,38 @@ def test_lead_without_a_flow_never_touches_the_contact(bot, flow):
     lead = waiting_lead()
     tasks.process_reply(lead.id, button("waq:yes"))
     assert bitrix_methods(bot) == ["crm.deal.update", "crm.timeline.comment.add"]
+
+
+# ------------------------------------------------------- review fixes (2, 4)
+
+
+def test_flow_clarify_keeps_its_wamid_for_the_quoted_reply(bot, flow, llm):
+    llm.label = classify.UNSURE
+    lead = flow_waiting_lead(flow)
+    assert tasks.process_reply(lead.id, text_message("hmm")) == "clarified"
+    lead.refresh_from_db()
+    # The fake Graph answers the first call with wamid.TEST1.
+    assert lead.clarify_wamid == "wamid.TEST1"
+
+
+@pytest.mark.parametrize("junk", ["n/a", "   ", "TBD\nnone"])
+def test_flow_clarify_with_test_phones_of_junk_is_sent_to_nobody(bot, flow, llm, junk):
+    flow.test_phones = junk
+    flow.save()
+    llm.label = classify.UNSURE
+    lead = flow_waiting_lead(flow)
+    assert tasks.process_reply(lead.id, text_message("hmm")) == "unclear"
+    assert bot.graph.calls == []
+    assert comments_of(bot) == ["AI: не понял ответ · переспрос не отправлен: номер не в списке тестовых"]
+
+
+def test_flow_replies_still_go_after_the_number_left_the_test_list(bot, flow):
+    # The template went out under the test list; the number was removed later.
+    # The customer opened the window by answering: the replies still go out.
+    flow.test_phones = CUSTOMER
+    flow.save()
+    lead = flow_waiting_lead(flow)
+    flow.test_phones = "+15550100009"
+    flow.save()
+    assert tasks.process_reply(lead.id, button("waq:yes")) == "qualified"
+    assert sent_texts(bot.graph) == ["FLOW-QUAL"]

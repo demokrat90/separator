@@ -16,7 +16,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from . import alerts, classify, flows, hooks, localtime, notify
-from .gate import KIND_CONFIRMATION, KIND_REMINDER, gate, post_message
+from .gate import KIND_CONFIRMATION, KIND_REMINDER, gate, post_message, wamid_of
 from .models import WaqEvent, WaqLead, WaqPhone, WaqSettings
 
 logger = logging.getLogger("django")
@@ -654,13 +654,15 @@ def _send_clarify(lead_id, text, buttons):
             },
         }
         try:
-            post_message(cfg.phone, payload)
+            response = post_message(cfg.phone, payload)
         except Exception as exc:
             logger.error("waq: clarify failed for deal %s: %s", lead.deal_id, exc)
             _record_failure(lead, WaqEvent.KIND_REPLY_ERROR, f"clarify: {exc}")
             return REPLY_FAILED
         lead.clarify_sent_at = timezone.now()
-        lead.save(update_fields=["clarify_sent_at"])
+        # A tap on its buttons quotes this wamid: the hook matches it to this lead.
+        lead.clarify_wamid = (wamid_of(response) or "")[:255]
+        lead.save(update_fields=["clarify_sent_at", "clarify_wamid"])
         return CLARIFY_SENT
 
 
@@ -744,13 +746,17 @@ def _reassign_contact(call_method, appinstance, lead, user_id):
             appinstance, "crm.contact.update", {"id": contact_id, "fields": {"ASSIGNED_BY_ID": user_id}}
         )
         if not (isinstance(answer, dict) and answer.get("result")):
-            raise Exception(f"unexpected answer: {str(answer)[:300]}")
-        return True
+            error = "unexpected answer"
+        else:
+            return True
     except Exception as exc:
-        logger.error("waq: %s failed for deal %s: %s", step, lead.deal_id, exc)
-        _record_failure(lead, WaqEvent.KIND_BITRIX_ERROR, f"{step}: {exc}")
-        alerts.send_alert(f"contact not reassigned (deal {lead.deal_id}): {step} failed")
-        return False
+        # crest.call_method puts the request into the exception text: only
+        # its type and HTTP status are logged and stored.
+        error = alerts.error_brief(exc)
+    logger.error("waq: %s failed for deal %s: %s", step, lead.deal_id, error)
+    _record_failure(lead, WaqEvent.KIND_BITRIX_ERROR, f"{step}: {error}")
+    alerts.send_alert(f"contact not reassigned (deal {lead.deal_id}): {step} failed")
+    return False
 
 
 def _timeline_comment(cfg, lead, comment):

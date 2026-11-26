@@ -126,14 +126,19 @@ class WaqFlow(models.Model):
     test_phones = models.TextField(
         blank=True,
         default="",
-        help_text="E.164, one per line. If not empty, the template goes only to these numbers",
+        help_text=(
+            "E.164, one per line. If not empty, the template goes only to these numbers "
+            "(not empty without a single number = to nobody)"
+        ),
     )
 
     notify_bitrix_user_id = models.PositiveIntegerField(null=True, blank=True)
     notify_telegram = models.BooleanField(default=False)
-    # Empty = the global WaqSettings.alert_chat_id.
+    # The only Telegram chat of this flow's notifications (they may carry the
+    # customer's name, number and question). Empty = no Telegram at all: the
+    # global alert chat is for technical alerts only.
     notify_telegram_chat_id = models.CharField(
-        max_length=64, blank=True, default="", help_text="Telegram chat for this flow; empty = the alert chat"
+        max_length=64, blank=True, default="", help_text="Telegram chat for this flow; empty = no Telegram"
     )
 
     class Meta:
@@ -142,6 +147,11 @@ class WaqFlow(models.Model):
 
     def __str__(self):
         return f"{self.name or 'flow'} ({self.campaign_id})"
+
+    def test_restricted(self):
+        """Test mode is on as soon as the field is not empty - even if not a
+        single number could be read from it (then nobody gets the template)."""
+        return bool(self.test_phones)
 
     def test_phone_list(self):
         """Normalized test numbers ("+" and digits), empty lines dropped."""
@@ -252,6 +262,8 @@ class WaqLead(models.Model):
     # When the clarifying question was sent (a flow lead, at most once; set
     # only after Meta accepted it).
     clarify_sent_at = models.DateTimeField(null=True, blank=True)
+    # Its wamid: a tap on its buttons (context.id) is matched to this lead.
+    clarify_wamid = models.CharField(max_length=255, blank=True, default="")
 
     class Meta:
         indexes = [models.Index(fields=["phone", "state"], name="waq_lead_phone_state")]

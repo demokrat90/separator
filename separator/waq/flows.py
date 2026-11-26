@@ -41,11 +41,15 @@ class Effective:
     reply_company: str
     # Flow only (WaqSettings has no such text): the clarifying question.
     reply_clarify: str
-    # Normalized E.164 numbers; empty = no test restriction.
+    # Normalized E.164 numbers of the test mode.
     test_phones: tuple = ()
+    # Test mode on: the flow's test_phones field is not empty. With no number
+    # readable from it (junk, blanks, text) nobody passes - it never means
+    # "no restriction".
+    test_restricted: bool = False
 
     def allows_phone(self, phone):
-        return not self.test_phones or phone in self.test_phones
+        return not self.test_restricted or phone in self.test_phones
 
 
 def is_flow_lead(lead):
@@ -53,10 +57,11 @@ def is_flow_lead(lead):
     return bool(lead.flow_id or (lead.campaign_id or "").strip())
 
 
-def _from(source, in_flow, enabled, test_phones=()):
+def _from(source, in_flow, enabled, test_phones=(), test_restricted=False):
     return Effective(
         in_flow=in_flow,
         enabled=bool(enabled),
+        test_restricted=bool(test_restricted),
         responsible_user_id=getattr(source, "responsible_user_id", None) or None,
         qualified_stage_id=(getattr(source, "qualified_stage_id", "") or "").strip(),
         project_fallback=(getattr(source, "project_fallback", "") or "").strip(),
@@ -74,4 +79,10 @@ def effective(cfg, lead):
     flow = lead.flow if lead.flow_id else None
     if flow is None:
         return _from(None, in_flow=True, enabled=False)
-    return _from(flow, in_flow=True, enabled=flow.enabled, test_phones=flow.test_phone_list())
+    return _from(
+        flow,
+        in_flow=True,
+        enabled=flow.enabled,
+        test_phones=flow.test_phone_list(),
+        test_restricted=flow.test_restricted(),
+    )

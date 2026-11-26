@@ -116,6 +116,35 @@ def _text(value, field):
     return value[:limit] if limit else value
 
 
+# A campaign id from the site: digits only (string or JSON integer), 1-32 long.
+CAMPAIGN_ID_MAX_DIGITS = 32
+
+
+def _campaign_id(value):
+    """(campaign_id, valid). Absent, null or blank = ("", True): no campaign.
+
+    Anything else that is not 1-32 digits (a bool, an object, an array, a
+    float, a longer or non-digit string) is (a non-empty marker, False): the
+    lead is blocked as an unknown campaign and never treated as one without a
+    campaign (the global texts and rules). The marker is only for the record;
+    no flow is ever looked up by it.
+    """
+    if value is None:
+        return "", True
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return "", True
+    elif isinstance(value, int) and not isinstance(value, bool):
+        text = str(value)
+    else:
+        marker = json.dumps(value, ensure_ascii=False, default=str)
+        return (marker or "invalid")[: _MAX_LENGTHS["campaign_id"]], False
+    if text.isascii() and text.isdigit() and len(text) <= CAMPAIGN_ID_MAX_DIGITS:
+        return text, True
+    return text[: _MAX_LENGTHS["campaign_id"]], False
+
+
 def _deal_id(value):
     if isinstance(value, bool):
         raise Invalid("deal_id must be a positive integer")
@@ -187,6 +216,7 @@ def _parse(payload):
         raise Invalid("wa_allowed must be a JSON boolean")
     consent = payload.get("consent")
     preferred = _text(payload.get("preferred_channel"), "preferred_channel")
+    campaign_id, campaign_valid = _campaign_id(payload.get("campaign_id"))
     return {
         "deal_id": _deal_id(payload["deal_id"]),
         "phone": _phone(payload["phone"]),
@@ -199,7 +229,8 @@ def _parse(payload):
         "lang": _text(payload.get("lang"), "lang"),
         "form_type": _text(payload.get("form_type"), "form_type"),
         "preferred_channel": preferred or None,
-        "campaign_id": _text(payload.get("campaign_id"), "campaign_id"),
+        "campaign_id": campaign_id,
+        "campaign_valid": campaign_valid,
         "wa_reason": _text(payload.get("wa_reason"), "wa_reason"),
         "consent": consent if isinstance(consent, (dict, list)) else None,
         "payload": _bounded_payload(payload),
@@ -253,7 +284,8 @@ def lead(request):
         return _json({"status": "duplicate"}, 202)
 
     flow = None
-    if values["campaign_id"]:
+    # A malformed campaign id is never looked up: blocked as unknown below.
+    if values.pop("campaign_valid") and values["campaign_id"]:
         flow = WaqFlow.objects.filter(campaign_id=values["campaign_id"]).first()
         values["flow"] = flow
 
@@ -272,8 +304,9 @@ def lead(request):
         blocked = True
         values["state"] = WaqLead.STATE_BLOCKED
         values["block_reason"] = "manual_stop"
-    elif flow is not None and flow.test_phone_list() and values["phone"] not in flow.test_phone_list():
-        # Test mode of the flow: the template goes only to the listed numbers.
+    elif flow is not None and flow.test_restricted() and values["phone"] not in flow.test_phone_list():
+        # Test mode of the flow: the template goes only to the listed numbers
+        # (a non-empty field without a single number = to nobody).
         blocked = True
         values["state"] = WaqLead.STATE_BLOCKED
         values["block_reason"] = "test_only"

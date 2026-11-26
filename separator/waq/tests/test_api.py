@@ -347,6 +347,67 @@ def test_test_phones_let_only_listed_numbers_through(client, queued, django_capt
 
 
 def test_empty_test_phones_lets_everyone_through(client, queued):
-    _flow(test_phones="  \n")
+    # Review fix 4: only a truly empty field means "no restriction"; blanks
+    # without a number now mean "to nobody" (see the test below).
+    _flow(test_phones="")
     response = post(client, body={**BODY, "campaign_id": CAMPAIGN})
     assert response.json() == {"status": "queued"}
+
+
+# ------------------------------------------------------- review fixes (4, 9)
+
+
+@pytest.mark.parametrize("junk", ["n/a", "   ", "TBD\nnone"])
+def test_flow_test_phones_without_a_single_number_block_every_lead(client, queued, junk):
+    _flow(test_phones=junk)
+    response = post(client, body={**BODY, "campaign_id": CAMPAIGN})
+    assert response.json() == {"status": "blocked", "reason": "test_only"}
+    assert queued == []
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [True, False, {"id": CAMPAIGN}, [], [CAMPAIGN], 12.5, -5, "abc", "245537-54792", "1" * 33, " 1 2 "],
+)
+def test_malformed_campaign_id_is_blocked_as_unknown_never_as_no_campaign(
+    client, queued, django_capture_on_commit_callbacks, bad
+):
+    from separator.waq import flows
+
+    _flow()
+    with django_capture_on_commit_callbacks(execute=True):
+        response = post(client, body={**BODY, "campaign_id": bad})
+    assert response.status_code == 202
+    assert response.json() == {"status": "blocked", "reason": "unknown_campaign"}
+    lead = WaqLead.objects.get()
+    assert lead.state == WaqLead.STATE_BLOCKED and lead.block_reason == "unknown_campaign"
+    assert lead.flow is None
+    # Never mistaken for a lead without a campaign (the global texts and rules).
+    assert lead.campaign_id != "" and flows.is_flow_lead(lead)
+    assert queued == []
+
+
+def test_campaign_id_of_32_digits_is_accepted(client, queued):
+    flow = _flow(campaign_id="1" * 32)
+    response = post(client, body={**BODY, "campaign_id": "1" * 32})
+    assert response.json() == {"status": "queued"}
+    assert WaqLead.objects.get().flow == flow
+
+
+@pytest.mark.parametrize("absent", ["missing", None, ""])
+def test_missing_null_or_empty_campaign_id_is_no_campaign(client, queued, absent):
+    body = dict(BODY)
+    if absent != "missing":
+        body["campaign_id"] = absent
+    response = post(client, body=body)
+    assert response.json() == {"status": "queued"}
+    lead = WaqLead.objects.get()
+    assert lead.campaign_id == "" and lead.flow is None
+
+
+def test_overlong_campaign_id_is_never_cut_to_an_existing_flow_key(client, queued):
+    _flow(campaign_id="1" * 64)
+    response = post(client, body={**BODY, "campaign_id": "1" * 70})
+    assert response.json() == {"status": "blocked", "reason": "unknown_campaign"}
+    assert WaqLead.objects.get().flow is None
+    assert queued == []

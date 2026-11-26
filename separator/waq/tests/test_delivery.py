@@ -22,6 +22,7 @@ pytestmark = pytest.mark.django_db
 
 CONF_WAMID = "wamid.CONF1"
 QUESTION = "Is there a payment plan for the three bedroom villa?"
+FLOW_CHAT = "-100222"
 
 
 @pytest.fixture()
@@ -64,6 +65,8 @@ def flow_with_notify(**overrides):
         "responsible_user_id": 88,
         "notify_bitrix_user_id": 55,
         "notify_telegram": True,
+        # Review fix 3: a flow's Telegram goes only to its own chat.
+        "notify_telegram_chat_id": FLOW_CHAT,
     }
     values.update(overrides)
     return make_flow(**values)
@@ -273,7 +276,7 @@ def test_flow_failed_status_marks_the_lead_comments_and_notifies(env):
     assert comments(env) == ["AI: НЕ ДОСТАВЛЕНО · код 131026 · Message undeliverable"]
     expected = f"AI: НЕ ДОСТАВЛЕНО · Test Project · код 131026 · Message undeliverable\nСделка {lead.deal_id}: {deal_url(lead)}"
     assert notifications(env) == [{"USER_ID": 55, "MESSAGE": expected}]
-    assert env.telegram == [(expected, None)]  # the global alert chat
+    assert env.telegram == [(expected, FLOW_CHAT)]  # the flow's own chat, never the alert chat
     # Not counted by the autostop: no negative reply, no autostop.
     assert not WaqEvent.objects.filter(kind=WaqEvent.KIND_NEGATIVE_REPLY).exists()
     assert WaqSettings.load().autostop_active is False
@@ -376,7 +379,7 @@ def test_undelivered_after_two_hours_is_noticed_once(env, hour):
     assert comments(env) == ["AI: пока не доставлено · 2 ч после отправки"]
     expected = f"AI: пока не доставлено · 2 ч после отправки · Test Project\nСделка {lead.deal_id}: {deal_url(lead)}"
     assert notifications(env) == [{"USER_ID": 55, "MESSAGE": expected}]
-    assert env.telegram == [(expected, None)]
+    assert env.telegram == [(expected, FLOW_CHAT)]
     lead.refresh_from_db()
     assert lead.undelivered_noticed_at is not None
     assert lead.state == WaqLead.STATE_CONFIRMATION_SENT  # the deal and the lead are not moved
@@ -493,7 +496,7 @@ def test_flow_question_notifies_with_the_question_verbatim(env, llm, caplog):
         f"Сделка {lead.deal_id}: {deal_url(lead)}"
     )
     assert notifications(env) == [{"USER_ID": 55, "MESSAGE": expected}]
-    assert env.telegram == [(expected, None)]
+    assert env.telegram == [(expected, FLOW_CHAT)]
     # The previous actions stay: flow reply, flow stage, the same comment.
     assert [call["payload"]["text"]["body"] for call in env.graph.calls] == ["FLOW-QUESTION"]
     assert ("crm.deal.update", {"id": lead.deal_id, "fields": {"STAGE_ID": "C5:FLOW_STAGE", "ASSIGNED_BY_ID": 88}}) in env.bitrix
@@ -569,8 +572,9 @@ def test_send_to_chat_uses_the_token_and_never_logs_the_text(cfg, settings, monk
 
     cfg.alert_chat_id = "-100111"
     cfg.save()
-    alerts.send_to_chat("secret question text", None)
-    assert posts[-1]["chat_id"] == "-100111"
+    # Review fix 3: no chat of the flow = not sent; never the alert chat.
+    assert alerts.send_to_chat("secret question text", None) is False
+    assert len(posts) == 1
 
     def failing_post(url, json=None, timeout=None):
         raise RuntimeError("telegram down")
@@ -607,3 +611,90 @@ def test_lead_without_a_flow_and_without_project_is_still_sent(cfg, graph):
     cfg.save()
     lead = make_lead(project="")
     assert gate(lead.id, KIND_CONFIRMATION).sent
+
+
+# ------------------------------------------------- review fix 3: no personal data
+
+
+def crest_like_error(method, data):
+    """What separator.bitrix.crest.call_method raises: the request data included."""
+    return Exception(
+        f"Failed to call bitrix: portal.example.test status 500, response: oops method: {method} data:{data}"
+    )
+
+
+PERSONAL = (QUESTION, CUSTOMER, CUSTOMER.lstrip("+"), "Test Person")
+
+
+def assert_no_personal_data(caplog):
+    stored = json.dumps([event.data for event in WaqEvent.objects.all()], ensure_ascii=False)
+    for secret in PERSONAL:
+        assert secret not in caplog.text
+        assert secret not in stored
+
+
+def test_notification_errors_never_carry_the_question_name_or_number(env, llm, monkeypatch, caplog):
+    from separator.bitrix import crest
+
+    def broken(app, method, data=None, **kw):
+        if method == "im.notify.system.add":
+            raise crest_like_error(method, data)
+        env.bitrix.append((method, data))
+        return {"result": {"CONTACT_ID": "501"}} if method == "crm.deal.get" else {"result": True}
+
+    def telegram_down(text, chat_id=None, **kw):
+        raise RuntimeError(f"telegram refused: {text}")
+
+    monkeypatch.setattr(crest, "call_method", broken)
+    monkeypatch.setattr(alerts, "send_to_chat", telegram_down)
+    lead = sent_lead(flow_with_notify(), name="Test Person")
+    with caplog.at_level(logging.DEBUG):
+        assert tasks.process_reply(lead.id, question_message()) == "qualified"
+
+    assert_no_personal_data(caplog)
+    errors = {event.data["channel"]: event.data["error"] for event in WaqEvent.objects.filter(kind=WaqEvent.KIND_NOTIFY_ERROR)}
+    assert errors == {"bitrix": "Exception (HTTP 500)", "telegram": "RuntimeError"}
+
+
+def test_contact_reassign_error_never_carries_the_request(env, monkeypatch, caplog):
+    from separator.bitrix import crest
+
+    def broken(app, method, data=None, **kw):
+        if method == "crm.contact.update":
+            raise crest_like_error(method, {**data, "NAME": "Test Person", "PHONE": CUSTOMER})
+        env.bitrix.append((method, data))
+        return {"result": {"CONTACT_ID": "501"}} if method == "crm.deal.get" else {"result": True}
+
+    monkeypatch.setattr(crest, "call_method", broken)
+    lead = sent_lead(flow_with_notify(), name="Test Person")
+    with caplog.at_level(logging.DEBUG):
+        assert tasks.process_reply(lead.id, {"id": "wamid.B1", "type": "button", "text": "x", "payload": "waq:yes"}) == "qualified"
+
+    assert_no_personal_data(caplog)
+    event = WaqEvent.objects.get(kind=WaqEvent.KIND_BITRIX_ERROR)
+    assert event.data["error"] == "crm.contact.update: Exception (HTTP 500)"
+    # The deal is still moved.
+    assert [method for method, _data in env.bitrix].count("crm.deal.update") == 1
+
+
+@pytest.mark.parametrize(
+    "kind", [notify.KIND_QUESTION, notify.KIND_FAILED, notify.KIND_UNDELIVERED, notify.KIND_UNCLEAR]
+)
+def test_flow_telegram_without_its_own_chat_never_goes_to_the_alert_chat(env, kind):
+    flow = flow_with_notify(notify_bitrix_user_id=None, notify_telegram_chat_id="  ")
+    lead = sent_lead(flow)
+    notify.notify(lead, kind, "AI: test")
+    assert env.telegram == []
+    event = WaqEvent.objects.get(kind=WaqEvent.KIND_NOTIFY_ERROR)
+    assert event.data == {"deal_id": lead.deal_id, "kind": kind, "channel": "telegram", "error": "no chat"}
+
+
+def test_send_to_chat_never_falls_back_to_the_alert_chat(cfg, settings, monkeypatch):
+    settings.WAQ_TG_TOKEN = "test-token"
+    cfg.alert_chat_id = "-100111"
+    cfg.save()
+    posts = []
+    monkeypatch.setattr(alerts.requests, "post", lambda url, json=None, timeout=None: posts.append(json))
+    assert alerts.send_to_chat("secret question text", None) is False
+    assert alerts.send_to_chat("secret question text", "  ") is False
+    assert posts == []

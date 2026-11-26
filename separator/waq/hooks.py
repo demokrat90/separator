@@ -99,8 +99,24 @@ def slim_message(message):
     }
 
 
+def context_id(message):
+    """The wamid the customer answered (a button tap or a quoted reply), or None."""
+    context = message.get("context")
+    if not isinstance(context, dict):
+        return None
+    value = context.get("id")
+    return str(value) if value else None
+
+
 def handle_inbound_value(value, phone=None):
     """Queue process_reply for messages from numbers we are waiting on.
+
+    A message that quotes one of our messages to this number (context.id = a
+    lead's confirmation, reminder or clarify wamid) belongs to that lead only:
+    it is queued for it if the lead still takes a reply, and for nobody
+    otherwise - never moved to another lead of the same number. Any other
+    message (no context, or a context we did not send) goes to the latest
+    lead waiting on the number, as before.
 
     `phone` is the business waba.Phone the webhook arrived on (may be None).
     Returns a list of short statuses for the log; never raises.
@@ -136,15 +152,37 @@ def handle_inbound_value(value, phone=None):
                 late_but_in_time = (
                     Q(state=WaqLead.STATE_NO_ANSWER, no_answer_at__gt=sent_at) if sent_at else Q(pk__in=[])
                 )
-                lead = (
-                    WaqLead.objects.filter(
-                        WaqLead.awaiting_reply_q() | late_but_in_time,
-                        Q(confirmation_attempted_at__gte=since)
-                        | Q(reminder_attempted_at__gte=since)
-                        | Q(confirmation_sent_at__gte=since),
-                        phone=customer,
+                accepting = WaqLead.objects.filter(
+                    WaqLead.awaiting_reply_q() | late_but_in_time,
+                    Q(confirmation_attempted_at__gte=since)
+                    | Q(reminder_attempted_at__gte=since)
+                    | Q(confirmation_sent_at__gte=since),
+                    phone=customer,
+                )
+                quoted_id = context_id(message)
+                if quoted_id:
+                    # The lead whose message was answered, whatever its state
+                    # (by the phone index: few rows per number).
+                    quoted = (
+                        WaqLead.objects.filter(phone=customer)
+                        .filter(
+                            Q(confirmation_wamid=quoted_id)
+                            | Q(reminder_wamid=quoted_id)
+                            | Q(clarify_wamid=quoted_id)
+                        )
+                        .only("id")
+                        .first()
                     )
-                    .order_by(
+                    if quoted is not None:
+                        if not accepting.filter(pk=quoted.id).exists():
+                            # Closed (or out of the window): nobody's reply.
+                            handled.append("quoted lead closed")
+                            continue
+                        publish(tasks.process_reply, [quoted.id, slim_message(message)])
+                        handled.append("queued")
+                        continue
+                lead = (
+                    accepting.order_by(
                         F("confirmation_attempted_at").desc(nulls_last=True),
                         F("confirmation_sent_at").desc(nulls_last=True),
                     )

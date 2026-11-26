@@ -636,3 +636,17 @@ def test_category_update_webhook_on_the_local_copy_makes_the_gate_refuse(cfg, gr
     lead = make_lead()
     assert gate(lead.id, KIND_CONFIRMATION).status == gate_module.REASON_MISCONFIGURED
     assert graph.calls == []
+
+
+@pytest.mark.parametrize("junk", ["n/a", "   ", "TBD\nnone"])
+def test_flow_test_phones_without_a_single_number_send_to_nobody(cfg, graph, junk):
+    _flow, lead = _flow_lead(enabled=True, test_phones=junk)
+    assert gate(lead.id, KIND_CONFIRMATION).status == gate_module.REASON_TEST_ONLY
+    assert graph.calls == []
+    lead.refresh_from_db()
+    assert lead.state == WaqLead.STATE_BLOCKED and lead.block_reason == "test_only"
+
+
+def test_flow_with_empty_test_phones_has_no_test_restriction(cfg, graph):
+    _flow, lead = _flow_lead(enabled=True, test_phones="")
+    assert gate(lead.id, KIND_CONFIRMATION).sent

@@ -460,3 +460,79 @@ def test_late_webhook_for_a_message_sent_before_no_answer_is_picked_up(cfg, queu
     value["messages"][0]["timestamp"] = str(int((cut_off + timedelta(minutes=1)).timestamp()))
     value["messages"][0]["id"] = "wamid.LATER"
     assert hooks.handle_inbound_value(value, cfg.phone) == ["not ours"]
+
+
+# ------------------------------------------- a reply that quotes one of our messages
+
+
+def quoting(context_id, message_id="wamid.IN9", sender_digits=CUSTOMER.lstrip("+")):
+    """A tap on a button (or a quoted reply) on the message `context_id`."""
+    value = inbound(sender_digits=sender_digits, message_id=message_id)
+    value["messages"][0] = {
+        "id": message_id,
+        "from": sender_digits,
+        "timestamp": "1791800000",
+        "type": "button",
+        "button": {"text": "Test Button Label", "payload": "waq:yes"},
+        "context": {"id": context_id},
+    }
+    return value
+
+
+def two_waiting_leads():
+    """An older lead A and a newer lead B of the same number, both waiting."""
+    older = waiting_lead(confirmation_wamid="wamid.A", confirmation_sent_at=timezone.now() - timedelta(hours=3))
+    newer = waiting_lead(confirmation_wamid="wamid.B", confirmation_sent_at=timezone.now() - timedelta(hours=1))
+    return older, newer
+
+
+def queued_lead_ids(queued):
+    return [kwargs["args"][0] for kwargs in queued]
+
+
+def test_tap_on_an_older_confirmation_goes_to_its_own_lead(cfg, queued):
+    older, _newer = two_waiting_leads()
+    assert hooks.handle_inbound_value(quoting("wamid.A"), cfg.phone) == ["queued"]
+    assert queued_lead_ids(queued) == [older.id]
+
+
+def test_tap_on_a_reminder_goes_to_its_own_lead(cfg, queued):
+    older, _newer = two_waiting_leads()
+    WaqLead.objects.filter(pk=older.pk).update(reminder_wamid="wamid.A-REMINDER")
+    assert hooks.handle_inbound_value(quoting("wamid.A-REMINDER"), cfg.phone) == ["queued"]
+    assert queued_lead_ids(queued) == [older.id]
+
+
+def test_tap_on_a_clarify_goes_to_its_own_lead(cfg, queued):
+    older, _newer = two_waiting_leads()
+    WaqLead.objects.filter(pk=older.pk).update(clarify_wamid="wamid.A-CLARIFY")
+    assert hooks.handle_inbound_value(quoting("wamid.A-CLARIFY"), cfg.phone) == ["queued"]
+    assert queued_lead_ids(queued) == [older.id]
+
+
+def test_tap_on_the_message_of_a_closed_lead_belongs_to_nobody(cfg, queued):
+    older, _newer = two_waiting_leads()
+    WaqLead.objects.filter(pk=older.pk).update(state=WaqLead.STATE_QUALIFIED)
+    assert hooks.handle_inbound_value(quoting("wamid.A"), cfg.phone) == ["quoted lead closed"]
+    assert queued == []
+
+
+def test_unknown_context_falls_back_to_the_latest_waiting_lead(cfg, queued):
+    _older, newer = two_waiting_leads()
+    assert hooks.handle_inbound_value(quoting("wamid.SOMETHING-ELSE"), cfg.phone) == ["queued"]
+    assert queued_lead_ids(queued) == [newer.id]
+
+
+def test_context_of_another_numbers_lead_falls_back_to_the_latest(cfg, queued):
+    from .conftest import CUSTOMER_2
+
+    _older, newer = two_waiting_leads()
+    waiting_lead(phone=CUSTOMER_2, confirmation_wamid="wamid.OTHER-NUMBER")
+    assert hooks.handle_inbound_value(quoting("wamid.OTHER-NUMBER"), cfg.phone) == ["queued"]
+    assert queued_lead_ids(queued) == [newer.id]
+
+
+def test_plain_text_still_goes_to_the_latest_waiting_lead(cfg, queued):
+    _older, newer = two_waiting_leads()
+    assert hooks.handle_inbound_value(inbound(), cfg.phone) == ["queued"]
+    assert queued_lead_ids(queued) == [newer.id]
