@@ -122,3 +122,16 @@ def hour(monkeypatch):
 
     monkeypatch.setattr(localtime, "local_hour", fake_local_hour)
     return state
+
+
+def make_flow(**overrides):
+    """A per-campaign flow, switched on, no texts (fictional campaign id)."""
+    from separator.waq.models import WaqFlow
+
+    values = {"campaign_id": "90000000001", "name": "Test Flow", "enabled": True}
+    values.update(overrides)
+    return WaqFlow.objects.create(**values)
+
+
+def make_flow_lead(flow, **overrides):
+    return make_lead(campaign_id=flow.campaign_id, flow=flow, **overrides)

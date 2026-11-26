@@ -186,3 +186,33 @@ def test_unknown_outcome_lead_ends_as_no_answer(cfg, graph, hour):
     tasks.run_schedule()
     lead.refresh_from_db()
     assert lead.state == WaqLead.STATE_NO_ANSWER
+
+
+def test_flow_lead_silence_ends_as_no_answer_without_any_message(cfg, graph, hour):
+    from .conftest import make_flow, make_flow_lead
+
+    flow = make_flow(reply_qual="FLOW-QUAL")
+    lead = make_flow_lead(
+        flow,
+        state=WaqLead.STATE_CONFIRMATION_SENT,
+        confirmation_sent_at=timezone.now() - timedelta(hours=25),
+    )
+    assert tasks.run_schedule()["no_answer"] == 1
+    lead.refresh_from_db()
+    assert lead.state == WaqLead.STATE_NO_ANSWER
+    assert graph.calls == []
+
+
+def test_flow_reminder_is_not_sent_while_the_flow_is_off(cfg, graph, hour):
+    from .conftest import make_flow, make_flow_lead
+
+    flow = make_flow(enabled=False)
+    lead = make_flow_lead(
+        flow,
+        state=WaqLead.STATE_CONFIRMATION_SENT,
+        confirmation_sent_at=timezone.now() - timedelta(minutes=181),
+    )
+    assert tasks.run_schedule().get("manual_stop") == 1
+    assert graph.calls == []
+    lead.refresh_from_db()
+    assert lead.state == WaqLead.STATE_CONFIRMATION_SENT

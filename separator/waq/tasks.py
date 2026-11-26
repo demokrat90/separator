@@ -15,7 +15,7 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from . import alerts, classify, hooks, localtime
+from . import alerts, classify, flows, hooks, localtime
 from .gate import KIND_CONFIRMATION, KIND_REMINDER, gate, post_message
 from .models import WaqEvent, WaqLead, WaqPhone, WaqSettings
 
@@ -35,6 +35,8 @@ COMMENT_LABELS = {
     classify.BOT: "спросил, не бот ли",
 }
 MEDIA_LABEL = "медиа, не расшифровано"
+# A lead with a flow: media is not a qualification, the lead keeps waiting.
+FLOW_MEDIA_COMMENT = "AI: медиа, не расшифровано · посмотреть вручную"
 NOT_LEAD_BUTTON_LABEL = "нажал кнопку «нет»"
 NOT_LEAD_TEXT_LABEL = "по тексту ответа: не оставлял заявку / ошибся номером / спам / не по делу"
 OUTCOME_COMMENTS = {
@@ -137,6 +139,8 @@ def _already_processed(lead_id, message_id):
 
 
 def _reply_text(cfg, lead, label):
+    # A lead with a flow takes every text from its flow only (empty = not sent).
+    cfg = flows.effective(cfg, lead)
     if label in (classify.QUAL, classify.QUAL_QUESTION, classify.BOT):
         return {
             classify.QUAL: cfg.reply_qual,
@@ -144,7 +148,7 @@ def _reply_text(cfg, lead, label):
             classify.BOT: cfg.reply_bot,
         }[label]
     if label == classify.WHO:
-        project = (lead.project or "").strip() or (cfg.project_fallback or "").strip()
+        project = (lead.project or "").strip() or cfg.project_fallback
         return (cfg.reply_who or "").replace("{{1}}", project)
     if label == classify.COMPANY:
         return cfg.reply_company
@@ -153,6 +157,17 @@ def _reply_text(cfg, lead, label):
     if label == classify.NOT_LEAD:
         return cfg.reply_not_me
     return ""
+
+
+def _qualifies(label, source, in_flow):
+    """QUAL, QUAL_QUESTION and BOT qualify (media comes as QUAL). In a flow only
+    the "Yes" button, QUAL text and QUAL_QUESTION do: BOT and media keep the
+    lead waiting there."""
+    if label not in (classify.QUAL, classify.QUAL_QUESTION, classify.BOT):
+        return False
+    if in_flow and (label == classify.BOT or source == WaqLead.SOURCE_MEDIA):
+        return False
+    return True
 
 
 def _opt_out(phone, reason, now):
@@ -203,6 +218,10 @@ def process_reply(lead_id, message):
             llm_error = "model is not sure"
             llm_error_kind = "unsure"
 
+    in_flow = flows.is_flow_lead(lead)
+    is_qual = _qualifies(label, source, in_flow)
+    flow_media = in_flow and label == classify.QUAL and source == WaqLead.SOURCE_MEDIA
+
     now = timezone.now()
     if label == classify.NOT_LEAD:
         WaqSettings.load()  # the row must exist before it is locked below
@@ -239,7 +258,7 @@ def process_reply(lead_id, message):
         if lead.replied_at is None:
             lead.replied_at = now
             update.append("replied_at")
-        if label in (classify.QUAL, classify.QUAL_QUESTION, classify.BOT):
+        if is_qual:
             lead.state = WaqLead.STATE_QUALIFIED
             lead.outcome_source = source or ""
             update += ["state", "outcome_source"]
@@ -269,7 +288,7 @@ def process_reply(lead_id, message):
             if not is_stop:
                 # Before any external call: a crash later must not skip the autostop.
                 _autostop_if_needed(locked_cfg, now)
-        # WHO / COMPANY: the lead keeps waiting.
+        # WHO / COMPANY (and BOT / media in a flow): the lead keeps waiting.
 
     cfg = WaqSettings.load()
 
@@ -284,9 +303,9 @@ def process_reply(lead_id, message):
     # 1. Reply to the customer. Only the manual stop blocks it (autostop is
     #    about templates; the customer wrote to us first). The closing reply
     #    belongs to the state this message set; WHO/COMPANY only while waiting.
-    is_qual = label in (classify.QUAL, classify.QUAL_QUESTION, classify.BOT)
     closing_state = lead.state if lead.state in CLOSING_STATES else None
-    reply = (_reply_text(cfg, lead, label) or "").strip()
+    # Media in a flow: nothing goes to the customer, an operator looks at it.
+    reply = "" if flow_media else (_reply_text(cfg, lead, label) or "").strip()
     reply_status = _send_reply(lead.id, reply, closing_state) if reply else REPLY_EMPTY
     # 2. The operator sees every message the bot actually sent.
     if reply_status == REPLY_SENT:
@@ -298,6 +317,11 @@ def process_reply(lead_id, message):
         _update_deal(cfg, lead)
         detail = MEDIA_LABEL if source == WaqLead.SOURCE_MEDIA else COMMENT_LABELS[label]
         parts = ["AI: КВАЛ", detail, lead.project or "", lead.form_type or ""]
+    elif flow_media:
+        parts = [FLOW_MEDIA_COMMENT]
+    elif label == classify.BOT:
+        # Only in a flow: answered, but not a qualification.
+        parts = ["AI: " + COMMENT_LABELS[label], lead.project or "", lead.form_type or ""]
     elif label == classify.NOT_LEAD:
         detail = NOT_LEAD_BUTTON_LABEL if source == WaqLead.SOURCE_BUTTON else NOT_LEAD_TEXT_LABEL
         parts = ["AI: НЕ ЛИД", detail]
@@ -309,6 +333,8 @@ def process_reply(lead_id, message):
 
     if is_qual:
         return "qualified"
+    if flow_media:
+        return "media"
     if label == classify.NOT_LEAD:
         return "not_lead"
     if label == classify.STOP:
@@ -342,8 +368,9 @@ def _send_reply(lead_id, text, closing_state=None):
         if not allowed:
             return REPLY_CLOSED
         cfg = WaqSettings.objects.select_related("phone", "phone__waba").get(pk=WaqSettings.SINGLETON_PK)
-        if not cfg.enabled:
+        if not flows.effective(cfg, lead).enabled:
             # Manual stop is the emergency brake: no outbound WhatsApp at all.
+            # A lead with a flow follows the flow's switch, any other the global one.
             _record_failure(lead, WaqEvent.KIND_REPLY_ERROR, "suppressed: manual stop")
             return REPLY_MANUAL_STOP
         if cfg.phone is None or not cfg.phone.phone_id or not cfg.phone.waba_id:
@@ -394,11 +421,14 @@ def _show_in_open_line(cfg, lead, text):
 
 
 def _update_deal(cfg, lead):
+    # A lead with a flow: stage and responsible from the flow only; an empty
+    # responsible there leaves the deal's responsible as it is.
+    effective = flows.effective(cfg, lead)
     fields = {}
-    if (cfg.qualified_stage_id or "").strip():
-        fields["STAGE_ID"] = cfg.qualified_stage_id.strip()
-    if cfg.responsible_user_id:
-        fields["ASSIGNED_BY_ID"] = cfg.responsible_user_id
+    if effective.qualified_stage_id:
+        fields["STAGE_ID"] = effective.qualified_stage_id
+    if effective.responsible_user_id:
+        fields["ASSIGNED_BY_ID"] = effective.responsible_user_id
     if not fields:
         return
     try:

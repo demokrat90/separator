@@ -490,3 +490,148 @@ def test_gate_refuses_a_reminder_when_reminders_are_off(cfg, graph, hour):
     lead = make_lead(state=WaqLead.STATE_CONFIRMATION_SENT, confirmation_sent_at=timezone.now() - timedelta(hours=3, minutes=10))
     assert gate(lead.id, KIND_REMINDER).status == gate_module.REASON_REMINDER_DISABLED
     assert graph.calls == []
+
+
+# ------------------------------------------------------------ per-campaign flows
+
+
+def _flow_lead(**flow_values):
+    from .conftest import make_flow, make_flow_lead
+
+    flow = make_flow(**flow_values)
+    return flow, make_flow_lead(flow)
+
+
+def test_flow_lead_empty_project_uses_the_flow_fallback(cfg, graph):
+    from .conftest import make_flow, make_flow_lead
+
+    flow = make_flow(project_fallback="Flow Project Fallback")
+    lead = make_flow_lead(flow, project="")
+    assert gate(lead.id, KIND_CONFIRMATION).sent
+    params = graph.calls[0]["payload"]["template"]["components"][0]["parameters"]
+    assert params == [{"type": "text", "text": "Flow Project Fallback"}]
+
+
+def test_flow_lead_never_gets_the_global_fallback(cfg, graph):
+    import json
+
+    from .conftest import make_flow, make_flow_lead
+
+    flow = make_flow(project_fallback="")
+    lead = make_flow_lead(flow, project="")
+    gate(lead.id, KIND_CONFIRMATION)
+    components = graph.calls[0]["payload"]["template"]["components"]
+    assert all(component["type"] != "body" for component in components)
+    assert "Test Project Fallback" not in json.dumps(graph.calls[0]["payload"])
+
+
+def test_flow_switch_governs_its_lead_not_the_global_one(cfg, graph):
+    cfg.enabled = False
+    cfg.save()
+    _flow, lead = _flow_lead(enabled=True)
+    assert gate(lead.id, KIND_CONFIRMATION).sent
+    other = make_lead(phone=CUSTOMER_2)
+    assert gate(other.id, KIND_CONFIRMATION).status == gate_module.REASON_MANUAL_STOP
+    assert len(graph.calls) == 1
+
+
+def test_flow_off_blocks_its_lead_while_the_global_switch_is_on(cfg, graph):
+    _flow, lead = _flow_lead(enabled=False)
+    assert gate(lead.id, KIND_CONFIRMATION).status == gate_module.REASON_MANUAL_STOP
+    assert graph.calls == []
+    lead.refresh_from_db()
+    assert lead.state == WaqLead.STATE_BLOCKED and lead.block_reason == "manual_stop"
+
+
+def test_flow_test_phones_let_only_the_listed_numbers_through(cfg, graph):
+    from .conftest import make_flow, make_flow_lead
+
+    flow = make_flow(test_phones="+1 555 010 0002\n")
+    other = make_flow_lead(flow, phone=CUSTOMER)
+    listed = make_flow_lead(flow, phone=CUSTOMER_2)
+    assert gate(other.id, KIND_CONFIRMATION).status == gate_module.REASON_TEST_ONLY
+    assert graph.calls == []
+    other.refresh_from_db()
+    assert other.state == WaqLead.STATE_BLOCKED and other.block_reason == "test_only"
+    assert WaqPhone.objects.get(phone=CUSTOMER).last_contacted_at is None
+    assert gate(listed.id, KIND_CONFIRMATION).sent
+    assert graph.calls[0]["payload"]["to"] == CUSTOMER_2.lstrip("+")
+
+
+def test_global_autostop_also_stops_a_flow_lead(cfg, graph):
+    cfg.autostop_active = True
+    cfg.save()
+    _flow, lead = _flow_lead(enabled=True)
+    assert gate(lead.id, KIND_CONFIRMATION).status == gate_module.REASON_AUTOSTOP
+    assert graph.calls == []
+
+
+def test_lead_whose_flow_was_deleted_is_never_sent(cfg, graph):
+    # campaign_id kept, flow gone (SET_NULL): never fall back to the global texts.
+    lead = make_lead(campaign_id="90000000002")
+    assert gate(lead.id, KIND_CONFIRMATION).status == gate_module.REASON_MANUAL_STOP
+    assert graph.calls == []
+
+
+def test_flow_switched_off_right_before_the_request_wins(cfg, graph, monkeypatch):
+    flow, lead = _flow_lead(enabled=True)
+    _change_after_the_attempt(monkeypatch, lambda _lead: type(flow).objects.filter(pk=flow.pk).update(enabled=False))
+    assert gate(lead.id, KIND_CONFIRMATION).status == gate_module.REASON_MANUAL_STOP
+    assert graph.calls == []
+    lead.refresh_from_db()
+    assert lead.state == WaqLead.STATE_BLOCKED
+
+
+def test_flow_test_phones_set_right_before_the_request_win(cfg, graph, monkeypatch):
+    flow, lead = _flow_lead(enabled=True)
+    _change_after_the_attempt(
+        monkeypatch, lambda _lead: type(flow).objects.filter(pk=flow.pk).update(test_phones=CUSTOMER_2)
+    )
+    assert gate(lead.id, KIND_CONFIRMATION).status == gate_module.REASON_TEST_ONLY
+    assert graph.calls == []
+    assert WaqPhone.objects.get(phone=CUSTOMER).last_contacted_at is None
+
+
+def test_flow_reminder_follows_the_flow_switch(cfg, graph, hour):
+    from .conftest import make_flow, make_flow_lead
+
+    flow = make_flow(enabled=False)
+    lead = make_flow_lead(
+        flow,
+        state=WaqLead.STATE_CONFIRMATION_SENT,
+        confirmation_sent_at=timezone.now() - timedelta(hours=3, minutes=10),
+    )
+    assert gate(lead.id, KIND_REMINDER).status == gate_module.REASON_MANUAL_STOP
+    assert graph.calls == []
+
+
+# ------------------------------------------- "the template became MARKETING" guard
+
+
+def test_category_update_webhook_on_the_local_copy_makes_the_gate_refuse(cfg, graph, sender):
+    """The guard works once the sender's WABA has a local copy of the template:
+    Meta's template_category_update then flips it and the gate refuses."""
+    from separator.waba import utils as waba_utils
+
+    Template.objects.create(
+        id="tpl-3", waba=sender.waba, name="request_details_offer", lang="en", category="UTILITY", status="APPROVED"
+    )
+    entry = {
+        "id": sender.waba.waba_id,
+        "changes": [
+            {
+                "field": "template_category_update",
+                "value": {
+                    "message_template_id": "tpl-3",
+                    "message_template_name": "request_details_offer",
+                    "message_template_language": "en",
+                    "previous_category": "UTILITY",
+                    "new_category": "MARKETING",
+                },
+            }
+        ],
+    }
+    waba_utils.template_category_update(entry)
+    lead = make_lead()
+    assert gate(lead.id, KIND_CONFIRMATION).status == gate_module.REASON_MISCONFIGURED
+    assert graph.calls == []

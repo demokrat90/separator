@@ -27,7 +27,7 @@ import requests
 from django.db import transaction
 from django.utils import timezone
 
-from . import alerts, classify, localtime
+from . import alerts, classify, flows, localtime
 from .models import WaqEvent, WaqLead, WaqPhone, WaqSettings
 
 logger = logging.getLogger("django")
@@ -43,6 +43,8 @@ STALE_AFTER = timedelta(minutes=30)
 # Refusal reasons, in the order they are checked.
 REASON_STALE = "stale"
 REASON_MANUAL_STOP = "manual_stop"
+# A flow in test mode: the template goes only to its test numbers.
+REASON_TEST_ONLY = "test_only"
 REASON_AUTOSTOP = "autostop"
 REASON_STOPLIST = "stoplist"
 REASON_CONTACTED_30D = "contacted_30d"
@@ -122,7 +124,8 @@ def _misconfiguration(cfg, kind):
 
 
 def build_template_payload(cfg, lead, kind):
-    project = (lead.project or "").strip() or (cfg.project_fallback or "").strip()
+    # A lead with a flow takes the fallback from its flow only (never the global one).
+    project = (lead.project or "").strip() or flows.effective(cfg, lead).project_fallback
     template = {
         "name": cfg.template_for(kind).strip(),
         "language": {"code": cfg.template_language.strip()},
@@ -207,10 +210,18 @@ def gate(lead_id, kind):
             return GateResult(REASON_STALE)
 
         # 1. Manual stop. A confirmation refused here is final (never sent later).
-        if not cfg.enabled:
+        #    A lead with a flow follows the flow's switch, any other the global one.
+        effective = flows.effective(cfg, lead)
+        if not effective.enabled:
             if kind == KIND_CONFIRMATION:
                 _set(lead, state=WaqLead.STATE_BLOCKED, block_reason=REASON_MANUAL_STOP)
             return GateResult(REASON_MANUAL_STOP)
+
+        # 1a. A flow in test mode sends only to its test numbers.
+        if not effective.allows_phone(lead.phone):
+            if kind == KIND_CONFIRMATION:
+                _set(lead, state=WaqLead.STATE_BLOCKED, block_reason=REASON_TEST_ONLY)
+            return GateResult(REASON_TEST_ONLY)
 
         # 2. Automatic stop.
         if cfg.autostop_active:
@@ -374,7 +385,14 @@ def _last_look(lead, phone_row, kind):
         .first()
         or {}
     )
-    if not fresh.get("enabled"):
+    if flows.is_flow_lead(lead):
+        # The flow row is read fresh through the just re-locked lead.
+        effective = flows.effective(None, lead)
+        if not effective.enabled:
+            return REASON_MANUAL_STOP
+        if not effective.allows_phone(lead.phone):
+            return REASON_TEST_ONLY
+    elif not fresh.get("enabled"):
         return REASON_MANUAL_STOP
     if fresh.get("autostop_active"):
         return REASON_AUTOSTOP

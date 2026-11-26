@@ -805,3 +805,203 @@ def test_reply_sent_after_no_answer_is_not_handled(bot):
 def test_reply_without_a_timestamp_after_no_answer_is_not_handled(bot):
     lead = _no_answer_lead(timezone.now())
     assert tasks.process_reply(lead.id, button("waq:yes")) == "not waiting"
+
+
+# ------------------------------------------------------------ per-campaign flows
+
+
+@pytest.fixture()
+def flow(bot):
+    """A flow with its own texts, stage and responsible; the global ones stay set."""
+    from .conftest import make_flow
+
+    return make_flow(
+        project_fallback="Flow Project Fallback",
+        qualified_stage_id="C1:FLOW_STAGE",
+        responsible_user_id=5,
+        reply_qual="FLOW-QUAL",
+        reply_qual_question="FLOW-QUESTION",
+        reply_bot="FLOW-BOT",
+        reply_not_me="FLOW-NOTME",
+        reply_stop="FLOW-STOP",
+        reply_who="FLOW-WHO {{1}}",
+        reply_company="FLOW-COMPANY",
+    )
+
+
+def flow_waiting_lead(flow, **overrides):
+    return waiting_lead(campaign_id=flow.campaign_id, flow=flow, **overrides)
+
+
+def deal_updates(bot):
+    return [data for method, data in bot.bitrix if method == "crm.deal.update"]
+
+
+def test_flow_yes_button_uses_the_flow_stage_responsible_and_text(bot, flow):
+    lead = flow_waiting_lead(flow)
+    assert tasks.process_reply(lead.id, button("waq:yes")) == "qualified"
+    lead.refresh_from_db()
+    assert lead.state == WaqLead.STATE_QUALIFIED
+    assert sent_texts(bot.graph) == ["FLOW-QUAL"]
+    assert bot.open_line[0]["args"][1:3] == [CUSTOMER, "FLOW-QUAL"]
+    assert deal_updates(bot) == [{"id": lead.deal_id, "fields": {"STAGE_ID": "C1:FLOW_STAGE", "ASSIGNED_BY_ID": 5}}]
+    assert bot.bitrix[-1][1]["fields"]["COMMENT"] == "AI: КВАЛ · подтвердил заявку · Test Project · test_form"
+
+
+def test_flow_without_a_responsible_changes_only_the_stage(bot, flow):
+    flow.responsible_user_id = None
+    flow.save()
+    lead = flow_waiting_lead(flow)
+    tasks.process_reply(lead.id, button("waq:yes"))
+    assert deal_updates(bot) == [{"id": lead.deal_id, "fields": {"STAGE_ID": "C1:FLOW_STAGE"}}]
+
+
+def test_flow_no_button_does_not_update_the_deal(bot, flow):
+    lead = flow_waiting_lead(flow)
+    assert tasks.process_reply(lead.id, button("waq:no")) == "not_lead"
+    assert sent_texts(bot.graph) == ["FLOW-NOTME"]
+    assert deal_updates(bot) == []
+    assert bot.bitrix == [("crm.timeline.comment.add", comment_payload(lead, "AI: НЕ ЛИД · нажал кнопку «нет»"))]
+
+
+def test_flow_question_qualifies_with_the_flow_stage(bot, flow, llm):
+    llm.label = classify.QUAL_QUESTION
+    lead = flow_waiting_lead(flow)
+    assert tasks.process_reply(lead.id, text_message("what is the payment plan?")) == "qualified"
+    lead.refresh_from_db()
+    assert lead.state == WaqLead.STATE_QUALIFIED
+    assert sent_texts(bot.graph) == ["FLOW-QUESTION"]
+    assert deal_updates(bot) == [{"id": lead.deal_id, "fields": {"STAGE_ID": "C1:FLOW_STAGE", "ASSIGNED_BY_ID": 5}}]
+
+
+def test_flow_bot_question_gets_the_flow_reply_and_keeps_waiting(bot, flow, llm):
+    llm.label = classify.BOT
+    lead = flow_waiting_lead(flow)
+    assert tasks.process_reply(lead.id, text_message("are you a bot?")) == "bot"
+    lead.refresh_from_db()
+    assert lead.state == WaqLead.STATE_CONFIRMATION_SENT
+    assert lead.replied_at is not None
+    assert sent_texts(bot.graph) == ["FLOW-BOT"]
+    assert deal_updates(bot) == []
+    comment = bot.bitrix[-1][1]["fields"]["COMMENT"]
+    assert comment == "AI: спросил, не бот ли · Test Project · test_form"
+    assert "КВАЛ" not in comment
+
+
+def test_flow_bot_question_then_yes_still_qualifies(bot, flow, llm):
+    llm.label = classify.BOT
+    lead = flow_waiting_lead(flow)
+    tasks.process_reply(lead.id, text_message("are you a bot?"))
+    assert tasks.process_reply(lead.id, button("waq:yes", message_id="wamid.B2")) == "qualified"
+    assert sent_texts(bot.graph) == ["FLOW-BOT", "FLOW-QUAL"]
+    assert len(deal_updates(bot)) == 1
+
+
+@pytest.mark.parametrize("mtype", ["audio", "image", "video", "document"])
+def test_flow_media_keeps_waiting_and_sends_nothing(bot, flow, llm, mtype):
+    lead = flow_waiting_lead(flow)
+    assert tasks.process_reply(lead.id, {"id": f"wamid.FM-{mtype}", "type": mtype}) == "media"
+    lead.refresh_from_db()
+    assert lead.state == WaqLead.STATE_CONFIRMATION_SENT
+    assert lead.replied_at is not None
+    assert llm.seen == []
+    assert bot.graph.calls == []
+    assert bot.open_line == []
+    assert bot.bitrix == [
+        ("crm.timeline.comment.add", comment_payload(lead, "AI: медиа, не расшифровано · посмотреть вручную"))
+    ]
+
+
+@pytest.mark.parametrize(
+    "label, project, expected",
+    [
+        (classify.WHO, "", "FLOW-WHO Flow Project Fallback"),
+        (classify.WHO, "Test Project", "FLOW-WHO Test Project"),
+        (classify.COMPANY, "", "FLOW-COMPANY"),
+    ],
+)
+def test_flow_who_and_company_reply_without_a_deal_update(bot, flow, llm, label, project, expected):
+    llm.label = label
+    lead = flow_waiting_lead(flow, project=project)
+    tasks.process_reply(lead.id, text_message("who is this?"))
+    assert sent_texts(bot.graph) == [expected]
+    assert deal_updates(bot) == []
+    lead.refresh_from_db()
+    assert lead.state == WaqLead.STATE_CONFIRMATION_SENT
+
+
+@pytest.mark.parametrize(
+    "field, message, label",
+    [
+        ("reply_qual", button("waq:yes"), None),
+        ("reply_not_me", button("waq:no"), None),
+        ("reply_bot", text_message("bot?"), classify.BOT),
+        ("reply_who", text_message("who?"), classify.WHO),
+        ("reply_company", text_message("which agency?"), classify.COMPANY),
+        ("reply_stop", text_message("stop"), classify.STOP),
+        ("reply_qual_question", text_message("price?"), classify.QUAL_QUESTION),
+    ],
+)
+def test_flow_empty_reply_sends_nothing_and_never_the_global_text(bot, flow, llm, field, message, label):
+    setattr(flow, field, "")
+    flow.save()
+    if label:
+        llm.label = label
+    lead = flow_waiting_lead(flow)
+    tasks.process_reply(lead.id, message)
+    assert sent_texts(bot.graph) == []
+    assert bot.open_line == []
+
+
+def test_flow_empty_qual_reply_still_moves_the_deal(bot, flow):
+    flow.reply_qual = ""
+    flow.save()
+    lead = flow_waiting_lead(flow)
+    tasks.process_reply(lead.id, button("waq:yes"))
+    assert sent_texts(bot.graph) == []
+    assert deal_updates(bot) == [{"id": lead.deal_id, "fields": {"STAGE_ID": "C1:FLOW_STAGE", "ASSIGNED_BY_ID": 5}}]
+
+
+def test_flow_reply_follows_the_flow_switch_not_the_global_one(bot, flow):
+    bot.cfg.enabled = False
+    bot.cfg.save()
+    lead = flow_waiting_lead(flow)
+    tasks.process_reply(lead.id, button("waq:yes"))
+    assert sent_texts(bot.graph) == ["FLOW-QUAL"]
+
+
+def test_flow_off_suppresses_the_reply_but_not_the_deal_actions(bot, flow):
+    flow.enabled = False
+    flow.save()
+    lead = flow_waiting_lead(flow)
+    tasks.process_reply(lead.id, button("waq:yes"))
+    assert sent_texts(bot.graph) == []
+    assert len(deal_updates(bot)) == 1
+    assert bot.bitrix[-1][1]["fields"]["COMMENT"].endswith("ответ клиенту не отправлен: ручной стоп")
+
+
+def test_lead_whose_flow_was_deleted_gets_no_reply_and_no_deal_change(bot):
+    lead = waiting_lead(campaign_id="90000000002")
+    tasks.process_reply(lead.id, button("waq:yes"))
+    assert sent_texts(bot.graph) == []
+    assert deal_updates(bot) == []
+
+
+@pytest.mark.parametrize(
+    "message, label, text, comment_part",
+    [
+        (button("waq:yes"), None, "QUAL-TEXT", "подтвердил заявку"),
+        (text_message("are you a bot?"), classify.BOT, "BOT-TEXT", "спросил, не бот ли"),
+        ({"id": "wamid.GM", "type": "audio"}, None, "QUAL-TEXT", "медиа, не расшифровано"),
+    ],
+)
+def test_lead_without_a_flow_is_unchanged_when_flows_exist(bot, flow, llm, message, label, text, comment_part):
+    if label:
+        llm.label = label
+    lead = waiting_lead()
+    assert tasks.process_reply(lead.id, message) == "qualified"
+    lead.refresh_from_db()
+    assert lead.state == WaqLead.STATE_QUALIFIED
+    assert sent_texts(bot.graph) == [text]
+    assert deal_updates(bot) == [{"id": lead.deal_id, "fields": {"STAGE_ID": "C0:TEST_STAGE", "ASSIGNED_BY_ID": 77}}]
+    assert bot.bitrix[-1][1]["fields"]["COMMENT"].startswith("AI: КВАЛ · " + comment_part)
