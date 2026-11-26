@@ -241,7 +241,11 @@ class WaqLead(models.Model):
     confirmation_sent_at = models.DateTimeField(null=True, blank=True, db_index=True)
     reminder_wamid = models.CharField(max_length=255, blank=True, default="")
     reminder_sent_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    # The first inbound message of the customer (any type).
     replied_at = models.DateTimeField(null=True, blank=True)
+    # The latest one: a flow lead that answered but is still waiting (BOT, WHO,
+    # an unclear reply...) is closed a day after it.
+    last_inbound_at = models.DateTimeField(null=True, blank=True)
     # When the scheduler gave up waiting. A reply that Meta timestamped before
     # this moment (queued, but not processed yet) is still handled.
     no_answer_at = models.DateTimeField(null=True, blank=True)
@@ -259,8 +263,9 @@ class WaqLead(models.Model):
     failed_at = models.DateTimeField(null=True, blank=True)
     # When the "not delivered yet" notice went out (a flow lead, once).
     undelivered_noticed_at = models.DateTimeField(null=True, blank=True)
-    # When the clarifying question was sent (a flow lead, at most once; set
-    # only after Meta accepted it).
+    # When the clarifying question was attempted (a flow lead, at most once):
+    # set and committed BEFORE the Graph request and kept whatever its outcome,
+    # so a lost answer or a dead worker never leads to a second one.
     clarify_sent_at = models.DateTimeField(null=True, blank=True)
     # Its wamid: a tap on its buttons (context.id) is matched to this lead.
     clarify_wamid = models.CharField(max_length=255, blank=True, default="")

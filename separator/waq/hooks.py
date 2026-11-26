@@ -205,6 +205,58 @@ def handle_inbound_value(value, phone=None):
 
 DELIVERY_STATUSES = ("sent", "delivered", "read", "failed")
 
+# A status whose wamid is not known (yet) is parked in the shared cache for a
+# while: Meta may report a confirmation before the gate has committed its
+# wamid; the gate replays it right after the commit (replay_parked_status).
+# Only the most senior status is kept; failed is below delivered, as in
+# tasks.process_status (a failure after a delivery is not trusted).
+STATUS_PARK_SECONDS = 120
+STATUS_PARK_RANK = {"sent": 1, "failed": 2, "delivered": 3, "read": 4}
+
+
+def park_key(wamid):
+    return f"waq:st:{wamid}"
+
+
+def _park_status(item):
+    """Keep the slimmed status in the cache unless a senior one is there.
+    Never raises (a cache error only loses the replay)."""
+    try:
+        from django.core.cache import cache
+
+        slim = slim_status(item)
+        key = park_key(slim["id"])
+        parked = cache.get(key)
+        if isinstance(parked, dict) and STATUS_PARK_RANK.get(parked.get("status"), 0) >= STATUS_PARK_RANK.get(
+            slim["status"], 0
+        ):
+            return False
+        cache.set(key, slim, STATUS_PARK_SECONDS)
+        return True
+    except Exception as exc:
+        logger.error("waq: status could not be parked: %s", type(exc).__name__)
+        return False
+
+
+def replay_parked_status(lead_id, wamid):
+    """Called by the gate right after it committed confirmation_wamid: a
+    status parked for that wamid is queued for the lead now. Never raises."""
+    try:
+        from django.core.cache import cache
+
+        key = park_key(wamid)
+        parked = cache.get(key)
+        if not isinstance(parked, dict):
+            return False
+        from . import tasks
+
+        publish(tasks.process_status, [lead_id, parked])
+        cache.delete(key)
+        return True
+    except Exception as exc:
+        logger.error("waq: parked status could not be replayed: %s", type(exc).__name__)
+        return False
+
 
 def slim_status(item):
     """What process_status needs: wamid, status, Meta time and the first error.
@@ -227,8 +279,10 @@ def handle_status_value(value, phone=None):
     """Queue process_status for Meta's statuses of our confirmation templates.
 
     Matched by WaqLead.confirmation_wamid only: statuses of any other message
-    (bot replies, operators' messages, other numbers) are ignored. One indexed
-    SELECT per webhook, no lock, no HTTP. Returns short statuses; never raises.
+    (bot replies, operators' messages, other numbers) are not queued - they are
+    parked in the cache for STATUS_PARK_SECONDS in case the wamid is one the
+    gate has not committed yet. One indexed SELECT per webhook, no lock, no
+    HTTP. Returns short statuses; never raises.
     """
     try:
         items = [
@@ -251,6 +305,7 @@ def handle_status_value(value, phone=None):
             try:
                 lead_id = leads.get(str(item["id"]))
                 if lead_id is None:
+                    _park_status(item)
                     handled.append("not ours")
                     continue
                 publish(tasks.process_status, [lead_id, slim_status(item)])

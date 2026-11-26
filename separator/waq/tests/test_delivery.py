@@ -698,3 +698,195 @@ def test_send_to_chat_never_falls_back_to_the_alert_chat(cfg, settings, monkeypa
     assert alerts.send_to_chat("secret question text", None) is False
     assert alerts.send_to_chat("secret question text", "  ") is False
     assert posts == []
+
+
+# ------------------------------------------- review fix 7: replied, then silence
+
+
+def replied_lead(flow=None, hours_ago=25, **overrides):
+    at = timezone.now() - timedelta(hours=hours_ago)
+    values = {"replied_at": at, "last_inbound_at": at, "delivery_status": "read"}
+    values.update(overrides)
+    return sent_lead(flow, minutes_ago=hours_ago * 60 + 5, **values)
+
+
+def test_flow_lead_that_replied_is_closed_a_day_after_its_last_message(env, hour):
+    flow = flow_with_notify()
+    lead = replied_lead(flow)
+    result = tasks.run_schedule()
+    assert result["closed_after_reply"] == 1
+    tasks.run_schedule()
+    lead.refresh_from_db()
+    assert lead.state == WaqLead.STATE_NO_ANSWER and lead.no_answer_at is not None
+    assert comments(env) == ["AI: ответа по существу нет · диалог закрыт"]  # once, not the silence one
+    assert not any(method == "crm.deal.update" for method, _ in env.bitrix)
+    assert notifications(env) == [] and env.telegram == [] and env.graph.calls == []
+
+
+def test_flow_lead_with_a_recent_message_stays_open(env, hour):
+    flow = flow_with_notify()
+    # First answer 30 h ago, the latest one 2 h ago.
+    lead = replied_lead(flow, hours_ago=30, last_inbound_at=timezone.now() - timedelta(hours=2))
+    assert tasks.run_schedule()["closed_after_reply"] == 0
+    lead.refresh_from_db()
+    assert lead.state == WaqLead.STATE_CONFIRMATION_SENT
+    assert env.bitrix == []
+
+
+def test_flow_lead_replied_before_the_new_field_falls_back_to_replied_at(env, hour):
+    flow = flow_with_notify()
+    lead = replied_lead(flow, last_inbound_at=None)
+    assert tasks.run_schedule()["closed_after_reply"] == 1
+    lead.refresh_from_db()
+    assert lead.state == WaqLead.STATE_NO_ANSWER
+
+
+def test_lead_without_a_flow_that_replied_is_left_waiting(env, hour):
+    lead = replied_lead()
+    assert tasks.run_schedule()["closed_after_reply"] == 0
+    lead.refresh_from_db()
+    assert lead.state == WaqLead.STATE_CONFIRMATION_SENT
+    assert env.bitrix == []
+
+
+def test_message_after_the_close_is_not_handled_but_one_sent_before_is(env, hour):
+    flow = flow_with_notify()
+    lead = replied_lead(flow)
+    tasks.run_schedule()
+    lead.refresh_from_db()
+    after = {"id": "wamid.LATE1", "type": "button", "text": "Yes", "payload": "waq:yes",
+             "timestamp": str(int((lead.no_answer_at + timedelta(minutes=1)).timestamp()))}
+    assert tasks.process_reply(lead.id, after) == "not waiting"
+    before = dict(after, id="wamid.LATE2", timestamp=str(int((lead.no_answer_at - timedelta(minutes=1)).timestamp())))
+    # The existing "answered before no_answer" rule: a message Meta stamped
+    # before the close is still handled (here: the Yes button qualifies).
+    assert tasks.process_reply(lead.id, before) == "qualified"
+
+
+# ------------------------------- review fix 8: a status before the wamid is saved
+
+
+def test_unknown_status_is_parked_with_the_senior_status_only(cfg, queued_statuses):
+    from django.core.cache import cache
+
+    for name in ("sent", "delivered", "sent", "failed"):
+        assert hooks.handle_status_value(status_value(raw_status("wamid.EARLY", name)), cfg.phone) == ["not ours"]
+    parked = cache.get("waq:st:wamid.EARLY")
+    assert parked["status"] == "delivered" and parked["id"] == "wamid.EARLY"
+    assert CUSTOMER.lstrip("+") not in json.dumps(parked)
+    hooks.handle_status_value(status_value(raw_status("wamid.EARLY", "read")), cfg.phone)
+    assert cache.get("waq:st:wamid.EARLY")["status"] == "read"
+    hooks.handle_status_value(status_value(raw_status("wamid.EARLY2", "sent")), cfg.phone)
+    hooks.handle_status_value(status_value(raw_status("wamid.EARLY2", "failed", code=131026)), cfg.phone)
+    assert cache.get("waq:st:wamid.EARLY2")["status"] == "failed"
+    assert queued_statuses == []
+
+
+def test_known_status_is_queued_not_parked(cfg, queued_statuses):
+    from django.core.cache import cache
+
+    sent_lead()
+    hooks.handle_status_value(status_value(raw_status(CONF_WAMID, "sent")), cfg.phone)
+    assert len(queued_statuses) == 1
+    assert cache.get(f"waq:st:{CONF_WAMID}") is None
+
+
+def test_cache_failure_never_breaks_the_status_hook(cfg, queued_statuses, monkeypatch):
+    from django.core.cache import cache
+
+    def boom(*args, **kwargs):
+        raise ConnectionError("redis is gone")
+
+    monkeypatch.setattr(cache, "get", boom)
+    monkeypatch.setattr(cache, "set", boom)
+    sent_lead()
+    value = status_value(raw_status("wamid.EARLY", "delivered"), raw_status(CONF_WAMID, "read"))
+    assert hooks.handle_status_value(value, cfg.phone) == ["not ours", "queued"]
+
+
+def test_gate_replays_a_status_parked_before_the_wamid_was_saved(
+    cfg, graph, queued_statuses, django_capture_on_commit_callbacks
+):
+    # The fake Graph answers the first send with wamid.TEST1; Meta's status of
+    # it arrived before the gate saved that wamid.
+    hooks.handle_status_value(status_value(raw_status("wamid.TEST1", "delivered")), cfg.phone)
+    assert queued_statuses == []
+    lead = make_lead()
+    with django_capture_on_commit_callbacks(execute=True):
+        assert gate(lead.id, KIND_CONFIRMATION).status == "sent"
+        # Not before the wamid is committed.
+        assert queued_statuses == []
+    assert len(queued_statuses) == 1
+    args = queued_statuses[0]["args"]
+    assert args[0] == lead.id and args[1]["id"] == "wamid.TEST1" and args[1]["status"] == "delivered"
+    # The replayed status is handled like any other.
+    assert tasks.process_status(*args) == "delivered"
+    lead.refresh_from_db()
+    assert lead.delivery_status == "delivered"
+
+
+def test_gate_without_a_parked_status_queues_nothing(cfg, graph, queued_statuses, django_capture_on_commit_callbacks):
+    lead = make_lead()
+    with django_capture_on_commit_callbacks(execute=True) as callbacks:
+        assert gate(lead.id, KIND_CONFIRMATION).status == "sent"
+    assert len(callbacks) == 1
+    assert queued_statuses == []
+
+
+# --------------------------- review fix 11: the 2 h notice re-checks the lead
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"replied_at": timezone.now()},
+        {"state": WaqLead.STATE_QUALIFIED},
+        {"delivery_status": "delivered"},
+        {"undelivered_noticed_at": timezone.now()},
+    ],
+)
+def test_undelivered_claim_rechecks_the_lead(env, change):
+    flow = flow_with_notify()
+    lead = sent_lead(flow, minutes_ago=121, delivery_status="sent")
+    # What a reply / status committed between the scheduler's SELECT and its claim.
+    WaqLead.objects.filter(pk=lead.pk).update(**change)
+    assert tasks._claim_undelivered_notice(lead.pk, timezone.now()) is False
+    assert env.bitrix == []
+
+
+def test_undelivered_claim_takes_a_still_silent_lead(env):
+    flow = flow_with_notify()
+    lead = sent_lead(flow, minutes_ago=121, delivery_status="sent")
+    assert tasks._claim_undelivered_notice(lead.pk, timezone.now()) is True
+    assert tasks._claim_undelivered_notice(lead.pk, timezone.now()) is False
+
+
+# ------------------------------- review fix 13: one late-delivery comment
+
+
+def test_sent_after_the_notice_is_not_a_late_delivery(env, hour):
+    flow = flow_with_notify()
+    lead = sent_lead(flow, minutes_ago=121)  # no status at all
+    tasks.run_schedule()
+    assert tasks.process_status(lead.id, status("sent")) == "sent"
+    assert comments(env) == ["AI: пока не доставлено · 2 ч после отправки"]
+    assert tasks.process_status(lead.id, status("delivered")) == "delivered"
+    tasks.process_status(lead.id, status("read"))
+    assert comments(env) == ["AI: пока не доставлено · 2 ч после отправки", "AI: доставлено с опозданием"]
+
+
+def test_delivered_after_read_keeps_its_time_and_no_second_comment(env, hour):
+    flow = flow_with_notify()
+    lead = sent_lead(flow, minutes_ago=121, delivery_status="sent")
+    tasks.run_schedule()
+    tasks.process_status(lead.id, status("read"))
+    lead.refresh_from_db()
+    assert lead.delivered_at is None and lead.read_at is not None
+    delivered = dict(status("delivered"), timestamp="1791799990")
+    tasks.process_status(lead.id, delivered)
+    lead.refresh_from_db()
+    assert lead.delivery_status == "read"
+    assert lead.delivered_at is not None and int(lead.delivered_at.timestamp()) == 1791799990
+    assert comments(env).count("AI: доставлено с опозданием") == 1
+    # A repeat changes nothing.
+    assert tasks.process_status(lead.id, delivered) == "unchanged"

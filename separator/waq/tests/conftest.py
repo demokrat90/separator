@@ -25,6 +25,17 @@ def no_network(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def clean_cache():
+    # The local-memory cache lives for the whole test process (statuses parked
+    # by the hook, the API rate limit): every test starts with an empty one.
+    from django.core.cache import cache
+
+    cache.clear()
+    yield
+    cache.clear()
+
+
+@pytest.fixture(autouse=True)
 def no_waba_subscription(monkeypatch):
     # Waba post_save queues a Graph subscription on commit; not under test here.
     from separator.waba import tasks as waba_tasks

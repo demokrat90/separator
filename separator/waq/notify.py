@@ -24,6 +24,7 @@ KIND_FAILED = "failed"
 KIND_UNDELIVERED = "undelivered"
 KIND_QUESTION = "question"
 KIND_UNCLEAR = "unclear"
+KIND_DEAL_NOT_UPDATED = "deal_not_updated"
 
 QUESTION_MAX = 1000
 

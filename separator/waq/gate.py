@@ -334,6 +334,12 @@ def gate(lead_id, kind):
                 if lead.state == WaqLead.STATE_CONFIRMATION_SENT:
                     fields["state"] = WaqLead.STATE_REMINDER_SENT
             _set(lead, **fields)
+            if kind == KIND_CONFIRMATION:
+                # Meta may have reported this wamid before it was committed
+                # (the statuses webhook found no lead): replay it after commit.
+                from . import hooks
+
+                transaction.on_commit(lambda: hooks.replay_parked_status(lead_id, wamid))
             return GateResult("sent", wamid)
 
         error = error[:2000]

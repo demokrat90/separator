@@ -45,11 +45,15 @@ def bot(cfg, graph, alerts_sent, monkeypatch, settings):
     # crm.deal.get answers with `deal`; a method listed in `failing` raises.
     deal = {"CONTACT_ID": "501"}
     failing = set()
+    # method -> the answer it gives instead of {"result": True}.
+    answers = {}
 
     def fake_call_method(app, method, data=None, **kw):
         bitrix_calls.append((method, data))
         if method in failing:
             raise Exception(f"{method}: test failure")
+        if method in answers:
+            return answers[method]
         if method == "crm.deal.get":
             return {"result": dict(deal)}
         return {"result": True}
@@ -64,6 +68,7 @@ def bot(cfg, graph, alerts_sent, monkeypatch, settings):
         open_line=open_line,
         deal=deal,
         failing=failing,
+        answers=answers,
     )
 
 
@@ -1207,7 +1212,8 @@ def test_flow_clarify_send_failure_is_recorded_alerted_and_not_retried(bot, flow
     assert tasks.process_reply(lead.id, text_message("hmm")) == "unclear"
     assert len(bot.graph.calls) == 1  # one attempt, no retry
     lead.refresh_from_db()
-    assert lead.clarify_sent_at is None
+    # Review fix 5: the attempt is marked before the POST and stays marked.
+    assert lead.clarify_sent_at is not None
     assert bot.open_line == []
     assert comments_of(bot) == ["AI: не понял ответ · переспрос не отправлен: ошибка отправки"]
     assert WaqEvent.objects.filter(kind=WaqEvent.KIND_REPLY_ERROR).count() == 1
@@ -1349,3 +1355,101 @@ def test_flow_replies_still_go_after_the_number_left_the_test_list(bot, flow):
     flow.save()
     assert tasks.process_reply(lead.id, button("waq:yes")) == "qualified"
     assert sent_texts(bot.graph) == ["FLOW-QUAL"]
+
+
+# ------------------------------------------------ review fixes (5, 6, 7)
+
+
+def test_flow_clarify_is_marked_before_the_post(bot, flow, llm):
+    """Review fix 5: the attempt is recorded (and committed) before Graph is
+    called - a lost answer or a dead worker never leads to a second clarify."""
+    llm.label = classify.UNSURE
+    lead = flow_waiting_lead(flow)
+    seen = []
+    from separator.waba import utils as waba_utils
+
+    real = waba_utils.call_api
+
+    def checking_call_api(*args, **kwargs):
+        seen.append(WaqLead.objects.get(pk=lead.id).clarify_sent_at)
+        return real(*args, **kwargs)
+
+    waba_utils.call_api = checking_call_api
+    try:
+        assert tasks.process_reply(lead.id, text_message("hmm")) == "clarified"
+    finally:
+        waba_utils.call_api = real
+    assert len(seen) == 1 and seen[0] is not None
+
+
+def test_flow_clarify_with_a_lost_answer_is_never_sent_again(bot, flow, llm, notified):
+    # Meta may have delivered it (timeout / 5xx): one attempt per lead, ever.
+    bot.graph.error = "test timeout"
+    bot.graph.status = 503
+    llm.label = classify.UNSURE
+    lead = flow_waiting_lead(flow)
+    assert tasks.process_reply(lead.id, text_message("hmm", message_id="wamid.L1")) == "unclear"
+    bot.graph.error = None
+    assert tasks.process_reply(lead.id, {"id": "wamid.L2", "type": "image"}) == "unclear_again"
+    assert tasks.process_reply(lead.id, text_message("hmm?", message_id="wamid.L3")) == "unclear_again"
+    assert len(bot.graph.calls) == 1
+    assert comments_of(bot)[0] == "AI: не понял ответ · переспрос не отправлен: ошибка отправки"
+    assert comments_of(bot)[1:] == [CLARIFY_AGAIN_COMMENT, CLARIFY_AGAIN_COMMENT]
+
+
+@pytest.mark.parametrize("how", ["raises", "result_false", "no_result"])
+def test_flow_deal_update_failure_is_flagged_alerted_and_notified(bot, flow, notified, how):
+    """Review fix 6: the qualification stands (reply sent, lead qualified), but
+    a person is told that the stage was not changed; nothing is retried."""
+    if how == "raises":
+        bot.failing.add("crm.deal.update")
+    else:
+        bot.answers["crm.deal.update"] = {"result": False} if how == "result_false" else {"error": "x"}
+    lead = flow_waiting_lead(flow)
+    assert tasks.process_reply(lead.id, button("waq:yes")) == "qualified"
+    lead.refresh_from_db()
+    assert lead.state == WaqLead.STATE_QUALIFIED
+    assert sent_texts(bot.graph) == ["FLOW-QUAL"]
+    assert len(deal_updates(bot)) == 1  # one attempt, no retry
+    assert comments_of(bot) == [
+        "AI: КВАЛ · стадия НЕ изменена: ошибка Битрикса · подтвердил заявку · Test Project · test_form"
+    ]
+    assert notified == [(lead.deal_id, "deal_not_updated", "AI: КВАЛ, но стадия не изменена · Test Project")]
+    assert len(bot.alerts) == 1 and str(lead.deal_id) in bot.alerts[0]
+    events = WaqEvent.objects.filter(kind=WaqEvent.KIND_BITRIX_ERROR)
+    assert [event.data["error"].split(":")[0] for event in events] == ["crm.deal.update"]
+
+
+def test_flow_deal_update_failure_after_the_contact_keeps_both_notes(bot, flow, notified):
+    bot.failing.add("crm.deal.update")
+    lead = flow_waiting_lead(flow, project="")
+    tasks.process_reply(lead.id, button("waq:yes"))
+    assert bitrix_methods(bot)[:3] == ["crm.deal.get", "crm.contact.update", "crm.deal.update"]
+    assert comments_of(bot) == ["AI: КВАЛ · стадия НЕ изменена: ошибка Битрикса · подтвердил заявку · test_form"]
+    assert notified == [(lead.deal_id, "deal_not_updated", "AI: КВАЛ, но стадия не изменена · —")]
+
+
+def test_lead_without_a_flow_deal_update_failure_is_handled_as_before(bot, notified):
+    bot.failing.add("crm.deal.update")
+    lead = waiting_lead()
+    assert tasks.process_reply(lead.id, button("waq:yes")) == "qualified"
+    assert comments_of(bot) == ["AI: КВАЛ · подтвердил заявку · Test Project · test_form"]
+    assert bot.alerts == [] and notified == []
+    assert WaqEvent.objects.filter(kind=WaqEvent.KIND_BITRIX_ERROR).count() == 1
+
+
+def test_every_inbound_message_moves_last_inbound_at(bot, flow, llm):
+    """Review fix 7: replied_at is the first answer, last_inbound_at the latest."""
+    llm.label = classify.WHO
+    lead = flow_waiting_lead(flow)
+    tasks.process_reply(lead.id, text_message("who?", message_id="wamid.W1"))
+    lead.refresh_from_db()
+    first_reply, first_inbound = lead.replied_at, lead.last_inbound_at
+    assert first_inbound is not None
+    WaqLead.objects.filter(pk=lead.id).update(
+        replied_at=first_reply - timedelta(hours=2), last_inbound_at=first_inbound - timedelta(hours=2)
+    )
+    tasks.process_reply(lead.id, text_message("which company?", message_id="wamid.W2"))
+    lead.refresh_from_db()
+    assert lead.replied_at == first_reply - timedelta(hours=2)
+    assert lead.last_inbound_at > first_inbound - timedelta(minutes=1)

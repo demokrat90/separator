@@ -31,6 +31,10 @@ AUTOSTOP_NEGATIVE_SHARE = 0.30
 # A flow lead whose confirmation has no "delivered" this long after the send
 # gets one comment and one notification (checked by run_schedule).
 UNDELIVERED_NOTICE_AFTER = timedelta(hours=2)
+# A flow lead that answered but is still waiting (BOT, WHO / COMPANY, an
+# unclear reply...) is closed this long after its latest inbound message (the
+# WhatsApp customer service window is over by then).
+REPLIED_CLOSE_AFTER = timedelta(hours=24)
 
 # Delivery statuses (Meta `statuses` webhook) of the confirmation, in order.
 # failed is final and is not taken after delivered / read.
@@ -55,6 +59,7 @@ SILENCE_COMMENTS = {
     "delivered": "AI: доставлено, ответа нет",
 }
 SILENCE_UNDELIVERED_COMMENT = "AI: не доставлено, ответа нет"
+REPLIED_CLOSE_COMMENT = "AI: ответа по существу нет · диалог закрыт"
 OUTCOME_COMMENTS = {
     classify.STOP: "AI: СТОП",
     classify.WHO: "AI: спросил „кто это“",
@@ -100,6 +105,9 @@ NOT_AN_ANSWER_TYPES = ("reaction", "system", "request_welcome")
 
 # Qualification in a flow with a responsible: the deal's contact gets him too.
 CONTACT_NOT_REASSIGNED = "контакт не переназначен"
+# Qualification in a flow whose crm.deal.update failed: a person moves the deal.
+DEAL_NOT_UPDATED = "стадия НЕ изменена: ошибка Битрикса"
+DEAL_NOT_UPDATED_NOTICE = "AI: КВАЛ, но стадия не изменена"
 
 
 # --------------------------------------------------------------------------- send
@@ -138,10 +146,11 @@ def run_schedule():
     ).update(state=WaqLead.STATE_NO_ANSWER, no_answer_at=now)
     if expired:
         _comment_silence(cfg, now)
+    closed = _close_after_reply(cfg, now)
     _notice_undelivered(cfg, now)
 
     if not cfg.reminder_enabled:
-        return {"no_answer": expired, "reminders": "disabled"}
+        return {"no_answer": expired, "closed_after_reply": closed, "reminders": "disabled"}
 
     due = WaqLead.objects.filter(
         state=WaqLead.STATE_CONFIRMATION_SENT,
@@ -160,7 +169,7 @@ def run_schedule():
             continue
         status = gate(lead.id, KIND_REMINDER).status
         outcomes[status] = outcomes.get(status, 0) + 1
-    return {"no_answer": expired, **outcomes}
+    return {"no_answer": expired, "closed_after_reply": closed, **outcomes}
 
 
 def _flow_lead_q():
@@ -170,9 +179,54 @@ def _flow_lead_q():
 def _comment_silence(cfg, now):
     """Flow leads just marked no_answer: one comment by the delivery status;
     the deal is not moved, nothing is sent."""
-    for lead in WaqLead.objects.filter(_flow_lead_q(), state=WaqLead.STATE_NO_ANSWER, no_answer_at=now):
+    for lead in WaqLead.objects.filter(
+        _flow_lead_q(), state=WaqLead.STATE_NO_ANSWER, no_answer_at=now, replied_at__isnull=True
+    ):
         comment = SILENCE_COMMENTS.get(lead.delivery_status, SILENCE_UNDELIVERED_COMMENT)
         _timeline_comment(cfg, lead, comment)
+
+
+def _replied_and_quiet_q(now):
+    """Answered at least once, nothing inbound for REPLIED_CLOSE_AFTER (a lead
+    from before last_inbound_at existed: its first answer counts)."""
+    deadline = now - REPLIED_CLOSE_AFTER
+    return Q(replied_at__isnull=False) & (
+        Q(last_inbound_at__lte=deadline) | Q(last_inbound_at__isnull=True, replied_at__lte=deadline)
+    )
+
+
+def _close_after_reply(cfg, now):
+    """Flow leads that answered but still wait (BOT, WHO / COMPANY, an unclear
+    reply, a reaction...) with no inbound message for a day: no_answer, one
+    comment; the deal is not moved, nothing is sent. Leads without a flow keep
+    the old behaviour (only never-answered leads are closed)."""
+    closed = 0
+    for lead in WaqLead.objects.filter(WaqLead.awaiting_reply_q(), _flow_lead_q(), _replied_and_quiet_q(now)):
+        # Conditional claim: a message handled meanwhile (process_reply holds
+        # the row lock and moves last_inbound_at) keeps the dialogue open.
+        done = WaqLead.objects.filter(WaqLead.awaiting_reply_q(), _replied_and_quiet_q(now), pk=lead.pk).update(
+            state=WaqLead.STATE_NO_ANSWER, no_answer_at=now
+        )
+        if not done:
+            continue
+        closed += 1
+        _timeline_comment(cfg, lead, REPLIED_CLOSE_COMMENT)
+    return closed
+
+
+def _claim_undelivered_notice(lead_pk, now):
+    """Claim the 2 h notice of one lead. Re-checks everything under the UPDATE:
+    an overlapping run, a delivered / failed status or a reply committed since
+    the scheduler's SELECT must not produce a second (or a wrong) notice."""
+    return bool(
+        WaqLead.objects.filter(
+            WaqLead.awaiting_reply_q(),
+            pk=lead_pk,
+            undelivered_noticed_at__isnull=True,
+            delivery_status__in=("", "sent"),
+            replied_at__isnull=True,
+        ).update(undelivered_noticed_at=now)
+    )
 
 
 def _notice_undelivered(cfg, now):
@@ -188,12 +242,7 @@ def _notice_undelivered(cfg, now):
     ).exclude(confirmation_wamid="")
     noticed = 0
     for lead in due:
-        # Claim first: an overlapping run or a delivered status arriving
-        # meanwhile must not produce a second (or a wrong) notice.
-        claimed = WaqLead.objects.filter(
-            pk=lead.pk, undelivered_noticed_at__isnull=True, delivery_status__in=("", "sent")
-        ).update(undelivered_noticed_at=now)
-        if not claimed:
+        if not _claim_undelivered_notice(lead.pk, now):
             continue
         noticed += 1
         _timeline_comment(cfg, lead, UNDELIVERED_COMMENT)
@@ -249,10 +298,21 @@ def process_status(lead_id, status):
                 lead.state = WaqLead.STATE_FAILED
                 update.append("state")
         else:
+            if new == "delivered" and current == "read" and lead.delivered_at is None:
+                # read came first: the status stays read; only the actual
+                # delivery time is kept (a late delivery, if any, was already
+                # commented with the read).
+                lead.delivered_at = at
+                lead.save(update_fields=["delivered_at"])
+                return "unchanged"
             if STATUS_RANK[new] <= current_rank:
                 return "unchanged"
+            # Once per lead: only the step from below delivered to delivered /
+            # read (a "sent" after the 2 h notice is not a delivery).
             late_delivery = (
-                current_rank < STATUS_RANK["delivered"] and lead.undelivered_noticed_at is not None
+                STATUS_RANK[new] >= STATUS_RANK["delivered"]
+                and current_rank < STATUS_RANK["delivered"]
+                and lead.undelivered_noticed_at is not None
             )
             lead.delivery_status = new
             update = ["delivery_status"]
@@ -426,6 +486,9 @@ def process_reply(lead_id, message):
         if lead.replied_at is None:
             lead.replied_at = now
             update.append("replied_at")
+        # The latest inbound message (a flow lead is closed a day after it).
+        lead.last_inbound_at = now
+        update.append("last_inbound_at")
         if is_qual:
             lead.state = WaqLead.STATE_QUALIFIED
             lead.outcome_source = source or ""
@@ -483,10 +546,18 @@ def process_reply(lead_id, message):
 
     # 3. Deal: stage/responsible only for a qualified lead; a timeline comment
     #    for every outcome (Bitrix actions run even under the manual stop).
+    deal_failed = False
     if is_qual:
-        contact_note = _update_deal(cfg, lead)
+        contact_note, deal_failed = _update_deal(cfg, lead) or ("", False)
         detail = MEDIA_LABEL if source == WaqLead.SOURCE_MEDIA else COMMENT_LABELS[label]
-        parts = ["AI: КВАЛ", detail, lead.project or "", lead.form_type or "", contact_note]
+        parts = [
+            "AI: КВАЛ",
+            DEAL_NOT_UPDATED if deal_failed else "",
+            detail,
+            lead.project or "",
+            lead.form_type or "",
+            contact_note,
+        ]
     elif label == classify.BOT:
         # Only in a flow: answered, but not a qualification.
         parts = ["AI: " + COMMENT_LABELS[label], lead.project or "", lead.form_type or ""]
@@ -498,6 +569,12 @@ def process_reply(lead_id, message):
     if reply_status in REPLY_NOTES:
         parts.append(REPLY_NOTES[reply_status])
     _timeline_comment(cfg, lead, " · ".join(part for part in parts if part))
+    if deal_failed:
+        # A flow lead only: qualified, the deal is not. No retry - a person
+        # moves it by hand.
+        alerts.send_alert(f"qualified, but the deal stage was not changed (deal {lead.deal_id}): crm.deal.update failed")
+        project_name = (lead.project or "").strip() or "—"
+        notify.notify(lead, notify.KIND_DEAL_NOT_UPDATED, f"{DEAL_NOT_UPDATED_NOTICE} · {project_name}")
 
     # 4. A question in a flow: a person gets it verbatim right away (one
     #    notification per inbound message - duplicates stopped above).
@@ -616,9 +693,11 @@ def _send_clarify(lead_id, text, buttons):
     buttons (same payloads as the template's quick replies), sent right after
     the customer's message, so the 24 h window is open.
 
-    Under the lead's row lock: asked at most once per lead (clarify_sent_at is
-    set only after Meta accepted it), only while the lead still waits, only
-    under the flow's switch and test numbers. One attempt, never retried here.
+    At most one ATTEMPT per lead: clarify_sent_at is set and committed under
+    the lead's row lock BEFORE the Graph request and stays set whatever happens
+    next (an error, a lost answer, a dead worker) - never asked again, neither
+    now nor for a later message. Only while the lead still waits, only under
+    the flow's switch and test numbers.
     """
     yes_title, no_title = buttons
     with transaction.atomic():
@@ -638,6 +717,10 @@ def _send_clarify(lead_id, text, buttons):
         if cfg.phone is None or not cfg.phone.phone_id or not cfg.phone.waba_id:
             _record_failure(lead, WaqEvent.KIND_REPLY_ERROR, "clarify: no sender phone")
             return REPLY_FAILED
+        # The attempt is recorded (committed with this block) before the request.
+        lead.clarify_sent_at = timezone.now()
+        lead.save(update_fields=["clarify_sent_at"])
+        sender = cfg.phone
         payload = {
             "messaging_product": "whatsapp",
             "to": lead.phone.lstrip("+"),
@@ -653,16 +736,22 @@ def _send_clarify(lead_id, text, buttons):
                 },
             },
         }
+
+    # The request, holding the lead row again (a reply closing the dialogue in
+    # between wins: nothing is sent, the attempt stays recorded).
+    with transaction.atomic():
+        lead = WaqLead.objects.select_for_update().get(pk=lead_id)
+        if not lead.awaits_reply():
+            return REPLY_CLOSED
         try:
-            response = post_message(cfg.phone, payload)
+            response = post_message(sender, payload)
         except Exception as exc:
             logger.error("waq: clarify failed for deal %s: %s", lead.deal_id, exc)
             _record_failure(lead, WaqEvent.KIND_REPLY_ERROR, f"clarify: {exc}")
             return REPLY_FAILED
-        lead.clarify_sent_at = timezone.now()
         # A tap on its buttons quotes this wamid: the hook matches it to this lead.
         lead.clarify_wamid = (wamid_of(response) or "")[:255]
-        lead.save(update_fields=["clarify_sent_at", "clarify_wamid"])
+        lead.save(update_fields=["clarify_wamid"])
         return CLARIFY_SENT
 
 
@@ -701,7 +790,10 @@ def _update_deal(cfg, lead):
     responsible there leaves the deal's (and the contact's) responsible as it
     is. A flow responsible goes to the deal's contact first, then to the deal
     (a Bitrix robot on the stage must already see the new responsible). Returns
-    CONTACT_NOT_REASSIGNED for the deal comment when that part failed, else "".
+    (contact_note, deal_failed): contact_note is CONTACT_NOT_REASSIGNED for the
+    deal comment when that part failed, else "". deal_failed (a flow lead only)
+    is True when crm.deal.update raised or did not answer with a true `result`;
+    a lead without a flow is never flagged (its behaviour is unchanged).
     """
     effective = flows.effective(cfg, lead)
     fields = {}
@@ -710,9 +802,10 @@ def _update_deal(cfg, lead):
     if effective.responsible_user_id:
         fields["ASSIGNED_BY_ID"] = effective.responsible_user_id
     if not fields:
-        return ""
+        return "", False
     reassign_contact = effective.in_flow and bool(effective.responsible_user_id)
     contact_done = False
+    deal_failed = False
     try:
         from separator.bitrix.crest import call_method
 
@@ -722,11 +815,16 @@ def _update_deal(cfg, lead):
         if reassign_contact:
             # The deal is updated whatever happens to the contact.
             contact_done = _reassign_contact(call_method, appinstance, lead, effective.responsible_user_id)
-        call_method(appinstance, "crm.deal.update", {"id": lead.deal_id, "fields": fields})
+        answer = call_method(appinstance, "crm.deal.update", {"id": lead.deal_id, "fields": fields})
+        if effective.in_flow and not (isinstance(answer, dict) and answer.get("result")):
+            deal_failed = True
+            logger.error("waq: crm.deal.update failed for deal %s: unexpected answer", lead.deal_id)
+            _record_failure(lead, WaqEvent.KIND_BITRIX_ERROR, "crm.deal.update: unexpected answer")
     except Exception as exc:
+        deal_failed = effective.in_flow
         logger.error("waq: crm.deal.update failed for deal %s: %s", lead.deal_id, exc)
         _record_failure(lead, WaqEvent.KIND_BITRIX_ERROR, f"crm.deal.update: {exc}")
-    return CONTACT_NOT_REASSIGNED if reassign_contact and not contact_done else ""
+    return (CONTACT_NOT_REASSIGNED if reassign_contact and not contact_done else ""), deal_failed
 
 
 def _reassign_contact(call_method, appinstance, lead, user_id):
