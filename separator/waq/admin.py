@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from .models import WaqEvent, WaqLead, WaqPhone, WaqSettings
+from .models import WaqEvent, WaqFlow, WaqLead, WaqPhone, WaqSettings
 
 
 @admin.register(WaqSettings)
@@ -62,6 +62,32 @@ class WaqSettingsAdmin(admin.ModelAdmin):
         return False
 
 
+@admin.register(WaqFlow)
+class WaqFlowAdmin(admin.ModelAdmin):
+    list_display = ("campaign_id", "name", "enabled", "responsible_user_id", "qualified_stage_id", "test_phones")
+    list_filter = ("enabled",)
+    search_fields = ("campaign_id", "name")
+    fieldsets = (
+        (None, {"fields": ("campaign_id", "name", "enabled", "test_phones")}),
+        ("Bitrix", {"fields": ("responsible_user_id", "qualified_stage_id", "project_fallback")}),
+        (
+            "Bot replies (empty = do not reply)",
+            {
+                "fields": (
+                    "reply_qual",
+                    "reply_qual_question",
+                    "reply_bot",
+                    "reply_not_me",
+                    "reply_stop",
+                    "reply_who",
+                    "reply_company",
+                )
+            },
+        ),
+        ("Notifications", {"fields": ("notify_bitrix_user_id", "notify_telegram")}),
+    )
+
+
 class WaqEventInline(admin.TabularInline):
     model = WaqEvent
     extra = 0
@@ -81,6 +107,7 @@ class WaqLeadAdmin(admin.ModelAdmin):
         "phone",
         "project",
         "form_type",
+        "campaign_id",
         "received_at",
         "confirmation_sent_at",
         "reminder_sent_at",
@@ -88,8 +115,9 @@ class WaqLeadAdmin(admin.ModelAdmin):
         "outcome_source",
     )
     list_filter = ("state", "outcome_source", "form_type", "site", "wa_allowed")
-    search_fields = ("deal_id", "phone", "project", "confirmation_wamid", "reminder_wamid")
+    search_fields = ("deal_id", "phone", "project", "campaign_id", "confirmation_wamid", "reminder_wamid")
     readonly_fields = ("received_at",)
+    raw_id_fields = ("flow",)
     inlines = [WaqEventInline]
 
 

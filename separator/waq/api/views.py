@@ -21,7 +21,7 @@ from django.utils.dateparse import parse_datetime
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 
-from separator.waq.models import WaqEvent, WaqLead, WaqSettings
+from separator.waq.models import WaqEvent, WaqFlow, WaqLead, WaqSettings
 
 logger = logging.getLogger("django")
 
@@ -199,6 +199,7 @@ def _parse(payload):
         "lang": _text(payload.get("lang"), "lang"),
         "form_type": _text(payload.get("form_type"), "form_type"),
         "preferred_channel": preferred or None,
+        "campaign_id": _text(payload.get("campaign_id"), "campaign_id"),
         "wa_reason": _text(payload.get("wa_reason"), "wa_reason"),
         "consent": consent if isinstance(consent, (dict, list)) else None,
         "payload": _bounded_payload(payload),
@@ -251,15 +252,31 @@ def lead(request):
     if WaqLead.objects.filter(deal_id=values["deal_id"]).exists():
         return _json({"status": "duplicate"}, 202)
 
+    flow = None
+    if values["campaign_id"]:
+        flow = WaqFlow.objects.filter(campaign_id=values["campaign_id"]).first()
+        values["flow"] = flow
+
     blocked = not values["wa_allowed"]
     if blocked:
         values["state"] = WaqLead.STATE_BLOCKED
         values["block_reason"] = values["wa_reason"]
-    elif not WaqSettings.load().enabled:
+    elif values["campaign_id"] and flow is None:
+        # A campaign we have no flow for must not fall back to the global texts.
+        blocked = True
+        values["state"] = WaqLead.STATE_BLOCKED
+        values["block_reason"] = "unknown_campaign"
+    elif not (flow.enabled if flow is not None else WaqSettings.load().enabled):
         # Manual stop at the moment of arrival: recorded only, never sent later.
+        # A lead with a flow follows the flow's switch, any other the global one.
         blocked = True
         values["state"] = WaqLead.STATE_BLOCKED
         values["block_reason"] = "manual_stop"
+    elif flow is not None and flow.test_phone_list() and values["phone"] not in flow.test_phone_list():
+        # Test mode of the flow: the template goes only to the listed numbers.
+        blocked = True
+        values["state"] = WaqLead.STATE_BLOCKED
+        values["block_reason"] = "test_only"
     try:
         with transaction.atomic():
             lead_obj = WaqLead.objects.create(**values)

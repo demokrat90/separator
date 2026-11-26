@@ -89,6 +89,63 @@ class WaqSettings(models.Model):
         return self.template_confirmation if kind == "confirmation" else self.template_reminder
 
 
+class WaqFlow(models.Model):
+    """Per-campaign settings of the bot, keyed by the site's campaign_id.
+
+    A lead that carries a known campaign_id takes its on/off switch, the
+    responsible user, the stage, the template project fallback and every bot
+    reply from its flow only (an empty reply = nothing is sent, the global text
+    is never substituted). Sender number, template, language, buttons, caps,
+    the stop list and the autostop stay global (WaqSettings).
+    """
+
+    campaign_id = models.CharField(max_length=64, unique=True)
+    name = models.CharField(max_length=255, blank=True, default="")
+    # Switch of this flow. The global WaqSettings.enabled only governs leads
+    # without a flow.
+    enabled = models.BooleanField(default=False)
+
+    responsible_user_id = models.PositiveIntegerField(null=True, blank=True)
+    qualified_stage_id = models.CharField(max_length=64, blank=True, default="")
+    project_fallback = models.CharField(
+        max_length=255, blank=True, default="", help_text="Template {{1}} when the lead has no project"
+    )
+
+    # Bot replies. Empty text = the reply is not sent, the actions still run.
+    reply_qual = models.TextField(blank=True, default="")
+    reply_qual_question = models.TextField(blank=True, default="")
+    reply_bot = models.TextField(blank=True, default="")
+    reply_not_me = models.TextField(blank=True, default="")
+    reply_stop = models.TextField(blank=True, default="")
+    reply_who = models.TextField(blank=True, default="", help_text="{{1}} is replaced with the project")
+    reply_company = models.TextField(blank=True, default="")
+
+    test_phones = models.TextField(
+        blank=True,
+        default="",
+        help_text="E.164, one per line. If not empty, the template goes only to these numbers",
+    )
+
+    notify_bitrix_user_id = models.PositiveIntegerField(null=True, blank=True)
+    notify_telegram = models.BooleanField(default=False)
+
+    class Meta:
+        verbose_name = "WAQ flow"
+        verbose_name_plural = "WAQ flows"
+
+    def __str__(self):
+        return f"{self.name or 'flow'} ({self.campaign_id})"
+
+    def test_phone_list(self):
+        """Normalized test numbers ("+" and digits), empty lines dropped."""
+        result = []
+        for line in (self.test_phones or "").splitlines():
+            digits = "".join(ch for ch in line if ch.isdigit())
+            if digits:
+                result.append("+" + digits)
+        return result
+
+
 class WaqLead(models.Model):
     STATE_RECEIVED = "received"
     STATE_BLOCKED = "blocked"
@@ -151,6 +208,10 @@ class WaqLead(models.Model):
     lead_created_at = models.DateTimeField()
     received_at = models.DateTimeField(default=timezone.now)
     payload = models.JSONField(default=dict, blank=True)
+    # The site's campaign id (as sent) and the flow it resolved to. A non-empty
+    # campaign_id without a flow is blocked on arrival (unknown_campaign).
+    campaign_id = models.CharField(max_length=64, blank=True, default="", db_index=True)
+    flow = models.ForeignKey(WaqFlow, on_delete=models.SET_NULL, null=True, blank=True, related_name="leads")
 
     state = models.CharField(max_length=24, choices=STATE_CHOICES, default=STATE_RECEIVED, db_index=True)
     block_reason = models.CharField(max_length=255, blank=True, default="")

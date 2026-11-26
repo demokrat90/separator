@@ -214,3 +214,139 @@ def test_lead_received_under_manual_stop_is_blocked_and_never_queued(
     lead = WaqLead.objects.get()
     assert lead.state == WaqLead.STATE_BLOCKED and lead.block_reason == "manual_stop"
     assert queued == []
+
+
+# ------------------------------------------------------------------ flows (campaign_id)
+
+CAMPAIGN = "24553754792"
+
+
+def _set_enabled(value):
+    cfg = WaqSettings.load()
+    cfg.enabled = value
+    cfg.save()
+
+
+def _flow(**kwargs):
+    from separator.waq.models import WaqFlow
+
+    defaults = {"campaign_id": CAMPAIGN, "name": "Test flow", "enabled": True}
+    defaults.update(kwargs)
+    return WaqFlow.objects.create(**defaults)
+
+
+def test_campaign_id_is_stored_and_linked_to_the_flow(client, queued, django_capture_on_commit_callbacks):
+    flow = _flow()
+    body = {**BODY, "campaign_id": f"  {CAMPAIGN} ", "lead_source": "site", "house_name": "H1"}
+    with django_capture_on_commit_callbacks(execute=True):
+        response = post(client, body=body)
+    assert response.status_code == 202
+    assert response.json() == {"status": "queued"}
+    lead = WaqLead.objects.get()
+    assert lead.campaign_id == CAMPAIGN
+    assert lead.flow == flow
+    assert lead.state == WaqLead.STATE_RECEIVED
+    # the other new site fields stay in the payload only
+    assert lead.payload["lead_source"] == "site"
+    assert lead.payload["house_name"] == "H1"
+    assert queued == [((), {"args": [lead.id], "retry": False})]
+
+
+def test_numeric_campaign_id_is_accepted(client, queued):
+    flow = _flow()
+    response = post(client, body={**BODY, "campaign_id": int(CAMPAIGN)})
+    assert response.status_code == 202
+    lead = WaqLead.objects.get()
+    assert lead.campaign_id == CAMPAIGN
+    assert lead.flow == flow
+
+
+def test_lead_without_campaign_id_behaves_as_before(client, queued, django_capture_on_commit_callbacks):
+    _flow()
+    with django_capture_on_commit_callbacks(execute=True):
+        response = post(client)
+    assert response.json() == {"status": "queued"}
+    lead = WaqLead.objects.get()
+    assert lead.campaign_id == ""
+    assert lead.flow is None
+    assert len(queued) == 1
+
+
+def test_blank_campaign_id_is_the_same_as_none(client, queued):
+    response = post(client, body={**BODY, "campaign_id": "   "})
+    assert response.json() == {"status": "queued"}
+    lead = WaqLead.objects.get()
+    assert lead.campaign_id == "" and lead.flow is None
+
+
+def test_unknown_campaign_id_is_blocked_and_never_queued(client, queued, django_capture_on_commit_callbacks):
+    _flow(campaign_id="111")
+    with django_capture_on_commit_callbacks(execute=True):
+        response = post(client, body={**BODY, "campaign_id": "999"})
+    assert response.status_code == 202
+    assert response.json() == {"status": "blocked", "reason": "unknown_campaign"}
+    lead = WaqLead.objects.get()
+    assert lead.state == WaqLead.STATE_BLOCKED
+    assert lead.block_reason == "unknown_campaign"
+    assert lead.campaign_id == "999"
+    assert lead.flow is None
+    assert queued == []
+
+
+def test_flow_disabled_blocks_its_lead_while_global_is_enabled(
+    client, queued, django_capture_on_commit_callbacks
+):
+    _flow(enabled=False)
+    _set_enabled(True)
+    with django_capture_on_commit_callbacks(execute=True):
+        flow_response = post(client, body={**BODY, "campaign_id": CAMPAIGN})
+        plain_response = post(client, body={**BODY, "deal_id": 4243})
+    assert flow_response.json() == {"status": "blocked", "reason": "manual_stop"}
+    assert plain_response.json() == {"status": "queued"}
+    flow_lead = WaqLead.objects.get(deal_id=4242)
+    assert flow_lead.state == WaqLead.STATE_BLOCKED and flow_lead.flow is not None
+    assert len(queued) == 1 and queued[0][1]["args"] == [WaqLead.objects.get(deal_id=4243).id]
+
+
+def test_flow_enabled_passes_its_lead_while_global_is_disabled(
+    client, queued, django_capture_on_commit_callbacks
+):
+    _flow(enabled=True)
+    _set_enabled(False)
+    with django_capture_on_commit_callbacks(execute=True):
+        flow_response = post(client, body={**BODY, "campaign_id": CAMPAIGN})
+        plain_response = post(client, body={**BODY, "deal_id": 4243})
+    assert flow_response.json() == {"status": "queued"}
+    assert plain_response.json() == {"status": "blocked", "reason": "manual_stop"}
+    assert WaqLead.objects.get(deal_id=4242).state == WaqLead.STATE_RECEIVED
+    assert WaqLead.objects.get(deal_id=4243).state == WaqLead.STATE_BLOCKED
+    assert len(queued) == 1
+
+
+def test_wa_not_allowed_wins_for_a_flow_lead(client, queued):
+    flow = _flow()
+    body = {**BODY, "campaign_id": CAMPAIGN, "wa_allowed": False, "wa_reason": "prefers_email"}
+    response = post(client, body=body)
+    assert response.json() == {"status": "blocked", "reason": "prefers_email"}
+    assert WaqLead.objects.get().flow == flow
+    assert queued == []
+
+
+def test_test_phones_let_only_listed_numbers_through(client, queued, django_capture_on_commit_callbacks):
+    _flow(test_phones="+15550100099\n  +1 555 010 0001  \n")
+    with django_capture_on_commit_callbacks(execute=True):
+        listed = post(client, body={**BODY, "campaign_id": CAMPAIGN})
+        other = post(
+            client, body={**BODY, "deal_id": 4243, "phone": "+1 555 010 0002", "campaign_id": CAMPAIGN}
+        )
+    assert listed.json() == {"status": "queued"}
+    assert other.json() == {"status": "blocked", "reason": "test_only"}
+    other_lead = WaqLead.objects.get(deal_id=4243)
+    assert other_lead.state == WaqLead.STATE_BLOCKED and other_lead.block_reason == "test_only"
+    assert len(queued) == 1
+
+
+def test_empty_test_phones_lets_everyone_through(client, queued):
+    _flow(test_phones="  \n")
+    response = post(client, body={**BODY, "campaign_id": CAMPAIGN})
+    assert response.json() == {"status": "queued"}
