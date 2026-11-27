@@ -18,13 +18,18 @@ from separator.waq.models import WaqMessage
 COLUMNS = ["time_dubai", "deal_id", "direction", "kind", "type", "text", "wamid"]
 
 # A cell starting with one of these is a formula in Excel / Sheets (CSV injection).
-FORMULA_STARTS = ("=", "+", "-", "@", "\t", "\r")
+FORMULA_STARTS = ("=", "+", "-", "@", "\t", "\r", "\n")
 
 
-def safe_cell(text):
-    """The text for the CSV: prefixed with ' if it could be read as a formula
-    (the journal itself keeps the text as written)."""
-    return f"'{text}" if text and text.startswith(FORMULA_STARTS) else text
+def safe_cell(value):
+    """A cell for the CSV: prefixed with ' if it could be read as a formula, also
+    after leading spaces an importer may trim (the journal keeps the text as is)."""
+    if value is None:
+        return ""
+    text = str(value)
+    if text.startswith(FORMULA_STARTS) or text.lstrip(" ").startswith(FORMULA_STARTS):
+        return f"'{text}"
+    return text
 
 
 def _day_start(value, option):
@@ -67,10 +72,10 @@ class Command(BaseCommand):
                 [
                     row.created_at.astimezone(dubai).strftime("%Y-%m-%d %H:%M:%S"),
                     "" if row.deal_id is None else row.deal_id,
-                    row.direction,
-                    row.kind,
-                    row.msg_type,
+                    safe_cell(row.direction),
+                    safe_cell(row.kind),
+                    safe_cell(row.msg_type),
                     safe_cell(row.text),
-                    row.wamid,
+                    safe_cell(row.wamid),
                 ]
             )

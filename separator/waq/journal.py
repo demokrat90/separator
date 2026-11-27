@@ -63,7 +63,10 @@ def _write(build):
             row = build()
             WaqMessage.objects.bulk_create([row], ignore_conflicts=True)
     except Exception as exc:
-        _log_failure(exc)
+        try:
+            _log_failure(exc)
+        except Exception:
+            pass
 
 
 def _after_commit(build):
@@ -72,7 +75,10 @@ def _after_commit(build):
     try:
         transaction.on_commit(lambda: _write(build))
     except Exception as exc:
-        _log_failure(exc)
+        try:
+            _log_failure(exc)
+        except Exception:
+            pass
 
 
 def record(lead, direction, kind, wamid="", msg_type="", text="", media_id=""):

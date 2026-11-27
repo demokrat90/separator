@@ -693,3 +693,30 @@ def test_published_message_headers_carry_no_customer_text(cfg, monkeypatch):
     assert headers["argsrepr"] == "(redacted)"
     assert headers["kwargsrepr"] == "{}"
     assert "Secret Caption" not in repr(headers)
+
+
+# ------------------------------------------------------------- second review pass
+
+
+@pytest.mark.parametrize("text", ["\n=1+1", "  =HYPERLINK(1)", " -2", "=cmd"])
+def test_export_defuses_newline_and_space_led_formulas(db, text):
+    make_message(900001, text=text)
+    rows = export()
+    assert rows[1][5] == "'" + text
+
+
+def test_export_defuses_type_and_wamid_columns_too(db):
+    msg = make_message(900001, text="ok")
+    WaqMessage.objects.filter(pk=msg.pk).update(msg_type="=x", wamid="+y")
+    rows = export()
+    assert rows[1][4] == "'=x" and rows[1][6] == "'+y"
+
+
+def test_status_replay_is_registered_before_the_journal_row(cfg, graph, sender, django_capture_on_commit_callbacks, monkeypatch):
+    order = []
+    monkeypatch.setattr(hooks, "replay_parked_status", lambda *a: order.append("replay"))
+    monkeypatch.setattr(journal, "_write", lambda build: order.append("journal"))
+    lead = make_lead()
+    with django_capture_on_commit_callbacks(execute=True):
+        assert gate(lead.id, KIND_CONFIRMATION).status == "sent"
+    assert order == ["replay", "journal"]
