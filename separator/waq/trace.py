@@ -14,6 +14,7 @@ the site nor the result of the gate.
 """
 
 import logging
+import re
 
 from django.db import transaction
 from django.utils import timezone
@@ -48,8 +49,38 @@ SEND_ERROR = "ошибка отправки"
 SEND_UNCONFIRMED = "отправка не подтверждена"
 
 
+_CODE = re.compile(r"^[a-z0-9_]{1,40}$")
+UNKNOWN_REASON = "неизвестная причина"
+
+
 def reason_text(code):
-    return REASONS.get(code, code)
+    """Russian text for a reason code; the site may join several with commas.
+
+    A value that is not a plain code (it comes from the request body) is never
+    shown as is: it could carry anything, including customer data.
+    """
+    texts = []
+    for part in str(code or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if part in REASONS:
+            texts.append(REASONS[part])
+        elif _CODE.match(part):
+            texts.append(part)
+        else:
+            texts.append(UNKNOWN_REASON)
+    return ", ".join(dict.fromkeys(texts))
+
+
+def project_text(project):
+    """The project name for a trace line, or "" if it does not look like one
+    (no digits, no '@', at most 80 characters): the value comes from the
+    request body and must not carry a name or a number into the chat."""
+    project = (project or "").strip()
+    if not project or len(project) > 80 or "@" in project or any(ch.isdigit() for ch in project):
+        return ""
+    return project
 
 
 def line(*parts):
@@ -106,7 +137,7 @@ def after_gate(lead_id, result):
                 from .models import WaqSettings
 
                 project = flows.effective(WaqSettings.load(), lead).project_fallback
-            text = line(TEMPLATE_SENT, project)
+            text = line(TEMPLATE_SENT, project_text(project))
         elif result.status == "failed":
             text = line(TEMPLATE_NOT_SENT, SEND_ERROR) if result.definite else SEND_UNCONFIRMED
         elif result.status == "cap":

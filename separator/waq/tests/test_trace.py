@@ -452,3 +452,49 @@ def test_trace_until_is_optional_and_has_the_agreed_help_text():
     )
     assert make_flow().trace_until is None
     assert json.dumps(trace.REASONS, ensure_ascii=False)
+
+
+# --- review fixes (Codex, trace diff) ---------------------------------------
+
+
+def test_trace_task_runs_outside_the_waq_queue():
+    from separator.waq import tasks as waq_tasks
+
+    assert waq_tasks.deliver_trace.queue == "default"
+    assert waq_tasks.deliver_trace.queue != waq_tasks.QUEUE
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("no_behavior,spam_neighbour", "нет поведения на сайте, похоже на спам"),
+        ("not_mobile, not_mobile", "не мобильный номер"),
+        ("lead_changed", "lead_changed"),
+        ("John Smith +971501234567", "неизвестная причина"),
+        ("call me at a@b.com", "неизвестная причина"),
+        ("", ""),
+        (None, ""),
+    ],
+)
+def test_reason_text_never_shows_free_text(raw, expected):
+    from separator.waq import trace
+
+    assert trace.reason_text(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("Hawana Salalah", "Hawana Salalah"),
+        ("  Jebel Sifah ", "Jebel Sifah"),
+        ("Villa 12", ""),
+        ("John +971501234567", ""),
+        ("x@y.z", ""),
+        ("A" * 81, ""),
+        ("", ""),
+    ],
+)
+def test_project_text_drops_values_that_could_carry_customer_data(raw, expected):
+    from separator.waq import trace
+
+    assert trace.project_text(raw) == expected

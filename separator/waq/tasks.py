@@ -119,7 +119,11 @@ def deliver_alert(text):
     return alerts.send_alert(text)
 
 
-@shared_task(queue=QUEUE, acks_late=False, ignore_result=True)
+# Not the waq queue: a slow Telegram must never delay a template (worker-misc).
+TRACE_QUEUE = "default"
+
+
+@shared_task(queue=TRACE_QUEUE, acks_late=False, ignore_result=True)
 def deliver_trace(lead_id, text):
     """One trace line (trace.py) to the flow's Telegram chat, with the deal link.
 
@@ -130,9 +134,11 @@ def deliver_trace(lead_id, text):
         lead = WaqLead.objects.select_related("flow").filter(pk=lead_id).first()
         if lead is None or not trace.active(lead):
             return False
-        cfg = WaqSettings.objects.select_related("phone", "phone__line", "phone__line__portal").get(
-            pk=WaqSettings.SINGLETON_PK
-        )
+        cfg = (
+            WaqSettings.objects.select_related("phone", "phone__line", "phone__line__portal")
+            .filter(pk=WaqSettings.SINGLETON_PK)
+            .first()
+        ) or WaqSettings.load()
         url = notify.deal_url(cfg, lead)
         message = f"{text}\nСделка {lead.deal_id}" + (f": {url}" if url else "")
         sent = alerts.send_to_chat(message, lead.flow.notify_telegram_chat_id.strip())
