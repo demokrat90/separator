@@ -92,13 +92,13 @@ def texts(env):
 def test_sent_template_line_with_the_deal_link(env, django_capture_on_commit_callbacks):
     lead = flow_lead(trace_flow())
     assert run_gate(lead, django_capture_on_commit_callbacks).sent
-    assert env.telegram == [(f"waq: шаблон отправлен · Test Project\n{link(lead)}", FLOW_CHAT)]
+    assert env.telegram == [(f"шаблон отправлен · Test Project\n{link(lead)}", FLOW_CHAT)]
 
 
 def test_sent_line_uses_the_flow_fallback_project(env, django_capture_on_commit_callbacks):
     lead = flow_lead(trace_flow(), project="")
     assert run_gate(lead, django_capture_on_commit_callbacks).sent
-    assert texts(env) == [f"waq: шаблон отправлен · Flow Fallback\n{link(lead)}"]
+    assert texts(env) == [f"шаблон отправлен · Flow Fallback\n{link(lead)}"]
 
 
 def test_the_line_is_queued_only_after_commit_and_after_the_post(env, django_capture_on_commit_callbacks):
@@ -147,14 +147,14 @@ def _test_only(lead, cfg):
 @pytest.mark.parametrize(
     "prepare, expected",
     [
-        (_stale, "waq: шаблон не отправлен · заявка старше 30 минут"),
-        (_manual_stop, "waq: шаблон не отправлен · поток выключен"),
-        (_test_only, "waq: шаблон не отправлен · номер не в тестовом списке"),
-        (_autostop, "waq: шаблон не отправлен · автостоп"),
-        (_stoplist, "waq: шаблон не отправлен · номер в стоп-листе"),
-        (_contacted, "waq: шаблон не отправлен · этому номеру уже писали за 30 дней"),
-        (_cap, "waq: отправка отложена · лимит отправок"),
-        (_misconfigured, "waq: шаблон не отправлен · ошибка настроек"),
+        (_stale, "шаблон не отправлен · заявка старше 30 минут"),
+        (_manual_stop, "шаблон не отправлен · поток выключен"),
+        (_test_only, "шаблон не отправлен · номер не в тестовом списке"),
+        (_autostop, "шаблон не отправлен · автостоп"),
+        (_stoplist, "шаблон не отправлен · номер в стоп-листе"),
+        (_contacted, "шаблон не отправлен · этому номеру уже писали за 30 дней"),
+        (_cap, "отправка отложена · лимит отправок"),
+        (_misconfigured, "шаблон не отправлен · ошибка настроек"),
     ],
 )
 def test_every_gate_refusal_has_its_line(env, cfg, django_capture_on_commit_callbacks, prepare, expected):
@@ -175,7 +175,7 @@ def test_refusal_right_before_the_request_has_its_line(env, monkeypatch, django_
 
     monkeypatch.setattr(gate_module, "build_template_payload", build_then_stop)
     assert run_gate(lead, django_capture_on_commit_callbacks).status == gate_module.REASON_MANUAL_STOP
-    assert texts(env) == [f"waq: шаблон не отправлен · поток выключен\n{link(lead)}"]
+    assert texts(env) == [f"шаблон не отправлен · поток выключен\n{link(lead)}"]
 
 
 def test_an_unknown_gate_reason_is_shown_as_its_code(env, django_capture_on_commit_callbacks):
@@ -187,7 +187,7 @@ def test_graph_rejection_line(env, django_capture_on_commit_callbacks):
     env.graph.status = 404
     lead = flow_lead(trace_flow())
     assert run_gate(lead, django_capture_on_commit_callbacks).status == "failed"
-    assert texts(env) == [f"waq: шаблон не отправлен · ошибка отправки\n{link(lead)}"]
+    assert texts(env) == [f"шаблон не отправлен · ошибка отправки\n{link(lead)}"]
 
 
 @pytest.mark.parametrize("status", [500, 503])
@@ -196,14 +196,14 @@ def test_unconfirmed_send_line_for_a_5xx(env, django_capture_on_commit_callbacks
     env.graph.status = status
     lead = flow_lead(trace_flow())
     assert run_gate(lead, django_capture_on_commit_callbacks).status == "failed"
-    assert texts(env) == [f"waq: отправка не подтверждена\n{link(lead)}"]
+    assert texts(env) == [f"отправка не подтверждена\n{link(lead)}"]
 
 
 def test_unconfirmed_send_line_for_a_response_without_an_id(env, monkeypatch, django_capture_on_commit_callbacks):
     monkeypatch.setattr(gate_module, "post_message", lambda sender, payload: {})
     lead = flow_lead(trace_flow())
     assert run_gate(lead, django_capture_on_commit_callbacks).status == "failed"
-    assert texts(env) == [f"waq: отправка не подтверждена\n{link(lead)}"]
+    assert texts(env) == [f"отправка не подтверждена\n{link(lead)}"]
 
 
 # ------------------------------------------------------------- no line at all
@@ -272,10 +272,10 @@ def test_the_line_has_neither_the_name_nor_the_number(env, django_capture_on_com
 def test_expiry_between_queueing_and_sending_drops_the_line(env, django_capture_on_commit_callbacks):
     flow = trace_flow()
     lead = flow_lead(flow)
-    tasks.deliver_trace(lead.id, "waq: шаблон отправлен · Test Project")
+    tasks.deliver_trace(lead.id, "шаблон отправлен · Test Project")
     assert len(env.telegram) == 1
     WaqFlow.objects.filter(pk=flow.pk).update(trace_until=timezone.now() - timedelta(seconds=1))
-    tasks.deliver_trace(lead.id, "waq: шаблон отправлен · Test Project")
+    tasks.deliver_trace(lead.id, "шаблон отправлен · Test Project")
     assert len(env.telegram) == 1
 
 
@@ -338,13 +338,13 @@ def test_blocked_by_the_flow_switch_has_a_line(env, client, django_capture_on_co
     response = receive(client, django_capture_on_commit_callbacks, site_body())
     assert response.json() == {"status": "blocked", "reason": "manual_stop"}
     lead = WaqLead.objects.get(deal_id=BODY["deal_id"])
-    assert env.telegram == [(f"waq: заявка не принята ботом · поток выключен\n{link(lead)}", FLOW_CHAT)]
+    assert env.telegram == [(f"заявка не принята ботом · поток выключен\n{link(lead)}", FLOW_CHAT)]
 
 
 def test_blocked_by_the_test_list_has_a_line(env, client, django_capture_on_commit_callbacks):
     trace_flow(test_phones=CUSTOMER_2)
     receive(client, django_capture_on_commit_callbacks, site_body())
-    assert texts(env)[0].startswith("waq: заявка не принята ботом · номер не в тестовом списке\n")
+    assert texts(env)[0].startswith("заявка не принята ботом · номер не в тестовом списке\n")
 
 
 @pytest.mark.parametrize(
@@ -363,7 +363,7 @@ def test_blocked_by_the_site_reason_has_a_line(env, client, django_capture_on_co
     body = site_body(wa_allowed=False, wa_reason=reason)
     response = receive(client, django_capture_on_commit_callbacks, body)
     assert response.json() == {"status": "blocked", "reason": reason}
-    assert texts(env)[0].startswith(f"waq: заявка не принята ботом · {shown}\n")
+    assert texts(env)[0].startswith(f"заявка не принята ботом · {shown}\n")
 
 
 def test_an_accepted_lead_has_no_receiver_line(env, client, django_capture_on_commit_callbacks):

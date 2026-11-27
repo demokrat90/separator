@@ -40,12 +40,12 @@ REASONS = {
     "duplicate_1h": "повтор за час",
 }
 
-RECEIVED_BLOCKED = "waq: заявка не принята ботом"
-TEMPLATE_SENT = "waq: шаблон отправлен"
-TEMPLATE_NOT_SENT = "waq: шаблон не отправлен"
-SEND_DEFERRED = "waq: отправка отложена"
+RECEIVED_BLOCKED = "заявка не принята ботом"
+TEMPLATE_SENT = "шаблон отправлен"
+TEMPLATE_NOT_SENT = "шаблон не отправлен"
+SEND_DEFERRED = "отправка отложена"
 SEND_ERROR = "ошибка отправки"
-SEND_UNCONFIRMED = "waq: отправка не подтверждена"
+SEND_UNCONFIRMED = "отправка не подтверждена"
 
 
 def reason_text(code):
