@@ -15,7 +15,7 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from . import alerts, classify, flows, hooks, localtime, notify, trace
+from . import alerts, classify, flows, hooks, journal, localtime, notify, trace
 from .gate import KIND_CONFIRMATION, KIND_REMINDER, gate, post_message, wamid_of
 from .models import WaqEvent, WaqLead, WaqPhone, WaqSettings
 
@@ -450,6 +450,10 @@ def process_reply(lead_id, message):
     if _already_processed(lead_id, message_id):
         return "duplicate"
 
+    # Matched to a lead that takes a reply and not a duplicate: journal it
+    # before it is classified (never changes the handling, see journal.py).
+    journal.record_inbound(lead, message)
+
     buttons = WaqSettings.load()
     label, source = classify.classify_local(message, buttons.button_yes_texts, buttons.button_no_texts)
     llm_error = None
@@ -711,12 +715,13 @@ def _send_reply(lead_id, text, closing_state=None):
             "text": {"body": text},
         }
         try:
-            post_message(cfg.phone, payload)
-            return REPLY_SENT
+            response = post_message(cfg.phone, payload)
         except Exception as exc:
             logger.error("waq: bot reply failed for deal %s: %s", lead.deal_id, exc)
             _record_failure(lead, WaqEvent.KIND_REPLY_ERROR, exc)
             return REPLY_FAILED
+        journal.record_reply(lead, text, wamid_of(response))
+        return REPLY_SENT
 
 
 def _send_clarify(lead_id, text, buttons):
@@ -783,6 +788,7 @@ def _send_clarify(lead_id, text, buttons):
         # A tap on its buttons quotes this wamid: the hook matches it to this lead.
         lead.clarify_wamid = (wamid_of(response) or "")[:255]
         lead.save(update_fields=["clarify_wamid"])
+        journal.record_clarify(lead, text, buttons, wamid_of(response))
         return CLARIFY_SENT
 
 

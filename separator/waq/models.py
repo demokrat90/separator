@@ -358,3 +358,52 @@ class WaqEvent(models.Model):
 
     def __str__(self):
         return f"{self.kind} @ {self.created_at:%Y-%m-%d %H:%M}"
+
+
+class WaqMessage(models.Model):
+    """The conversation journal: every message of the bot's dialogue with a lead.
+
+    Written at four points only (see journal.py): the template, a bot reply, the
+    clarifying question and an inbound message matched to a lead. Brokers'
+    messages from Bitrix and unmatched inbound messages are not here. Never
+    deleted automatically.
+    """
+
+    DIRECTION_IN = "in"
+    DIRECTION_OUT = "out"
+    DIRECTION_CHOICES = [(DIRECTION_IN, "in"), (DIRECTION_OUT, "out")]
+
+    KIND_TEMPLATE = "template"
+    KIND_REPLY = "reply"
+    KIND_CLARIFY = "clarify"
+    KIND_INBOUND = "inbound"
+    KIND_CHOICES = [
+        (KIND_TEMPLATE, "template"),
+        (KIND_REPLY, "reply"),
+        (KIND_CLARIFY, "clarify"),
+        (KIND_INBOUND, "inbound"),
+    ]
+
+    lead = models.ForeignKey(WaqLead, on_delete=models.SET_NULL, null=True, blank=True, related_name="messages")
+    deal_id = models.BigIntegerField(null=True, blank=True, db_index=True)
+    campaign_id = models.CharField(max_length=64, blank=True, default="", db_index=True)
+    direction = models.CharField(max_length=3, choices=DIRECTION_CHOICES)
+    kind = models.CharField(max_length=16, choices=KIND_CHOICES)
+    wamid = models.CharField(max_length=255, blank=True, default="")
+    # text, button, interactive, audio, image, sticker, template ...
+    msg_type = models.CharField(max_length=32, blank=True, default="")
+    text = models.TextField(blank=True, default="")
+    media_id = models.CharField(max_length=255, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["direction", "wamid"],
+                condition=~models.Q(wamid=""),
+                name="waq_message_direction_wamid_uniq",
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.direction} {self.kind} deal {self.deal_id}"

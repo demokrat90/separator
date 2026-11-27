@@ -27,7 +27,7 @@ import requests
 from django.db import transaction
 from django.utils import timezone
 
-from . import alerts, classify, flows, localtime, trace
+from . import alerts, classify, flows, journal, localtime, trace
 from .models import WaqEvent, WaqLead, WaqPhone, WaqSettings
 
 logger = logging.getLogger("django")
@@ -347,6 +347,8 @@ def _gate(lead_id, kind):
                 if lead.state == WaqLead.STATE_CONFIRMATION_SENT:
                     fields["state"] = WaqLead.STATE_REMINDER_SENT
             _set(lead, **fields)
+            # The journal never changes the outcome (see journal.py).
+            journal.record_template(cfg, lead, kind, wamid)
             if kind == KIND_CONFIRMATION:
                 # Meta may have reported this wamid before it was committed
                 # (the statuses webhook found no lead): replay it after commit.

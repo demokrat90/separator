@@ -71,7 +71,8 @@ def normalize_phone(value):
 def slim_message(message):
     """What process_reply needs: id, type, the visible text and a button payload.
 
-    Media captions, contacts and profile names are not passed on.
+    A media message also carries its media id and caption (for the journal only;
+    the classifier never reads them). Contacts and profile names are not passed on.
     """
     mtype = message.get("type")
     text = None
@@ -90,13 +91,19 @@ def slim_message(message):
                 text = reply.get("title")
                 payload = reply.get("id")
                 break
-    return {
+    slim = {
         "id": message.get("id"),
         "type": mtype,
         "timestamp": message.get("timestamp"),
         "text": text,
         "payload": payload,
     }
+    if mtype in ("image", "audio", "video", "document", "sticker"):
+        media = message.get(mtype) or {}
+        if isinstance(media, dict):
+            slim["media_id"] = media.get("id")
+            slim["caption"] = media.get("caption")
+    return slim
 
 
 def context_id(message):

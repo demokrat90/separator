@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from .models import WaqEvent, WaqFlow, WaqLead, WaqPhone, WaqSettings
+from .models import WaqEvent, WaqFlow, WaqLead, WaqMessage, WaqPhone, WaqSettings
 
 
 @admin.register(WaqSettings)
@@ -140,3 +140,29 @@ class WaqEventAdmin(admin.ModelAdmin):
     search_fields = ("lead__deal_id",)
     raw_id_fields = ("lead",)
     readonly_fields = ("created_at",)
+
+
+@admin.register(WaqMessage)
+class WaqMessageAdmin(admin.ModelAdmin):
+    """The conversation journal: read only, no adding, changing or deleting."""
+
+    list_display = ("created_at", "deal_id", "campaign_id", "direction", "kind", "msg_type", "short_text")
+    list_filter = ("direction", "kind", "campaign_id")
+    search_fields = ("deal_id",)
+    ordering = ("-created_at",)
+
+    def get_readonly_fields(self, request, obj=None):
+        return [field.name for field in self.model._meta.fields]
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    @admin.display(description="text")
+    def short_text(self, obj):
+        return (obj.text or "")[:80]
