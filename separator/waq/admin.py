@@ -85,7 +85,10 @@ class WaqFlowAdmin(admin.ModelAdmin):
                 )
             },
         ),
-        ("Notifications", {"fields": ("notify_bitrix_user_id", "notify_telegram", "notify_telegram_chat_id")}),
+        (
+            "Notifications",
+            {"fields": ("notify_bitrix_user_id", "notify_telegram", "notify_telegram_chat_id", "trace_until")},
+        ),
     )
 
 

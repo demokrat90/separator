@@ -141,6 +141,17 @@ class WaqFlow(models.Model):
         max_length=64, blank=True, default="", help_text="Telegram chat for this flow; empty = no Telegram"
     )
 
+    # Trace lines (trace.py): while this moment is in the future, every bot
+    # action on a lead of the flow is reported to the flow's Telegram chat.
+    trace_until = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text=(
+            "Пока не наступила эта дата, по каждой заявке потока в Telegram-чат потока уходит "
+            "строка о действии бота. Пусто — выключено"
+        ),
+    )
+
     class Meta:
         verbose_name = "WAQ flow"
         verbose_name_plural = "WAQ flows"

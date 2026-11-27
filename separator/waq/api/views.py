@@ -21,6 +21,7 @@ from django.utils.dateparse import parse_datetime
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 
+from separator.waq import trace
 from separator.waq.models import WaqEvent, WaqFlow, WaqLead, WaqSettings
 
 logger = logging.getLogger("django")
@@ -318,6 +319,8 @@ def lead(request):
         return _json({"status": "duplicate"}, 202)
 
     if blocked:
+        # A trace line for a flow lead (queued after the commit, never raises).
+        trace.received_blocked(lead_obj, values["block_reason"])
         return _json({"status": "blocked", "reason": values["block_reason"]}, 202)
 
     # ATOMIC_REQUESTS: queue only after the lead row is committed.

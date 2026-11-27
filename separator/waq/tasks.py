@@ -15,7 +15,7 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from . import alerts, classify, flows, hooks, localtime, notify
+from . import alerts, classify, flows, hooks, localtime, notify, trace
 from .gate import KIND_CONFIRMATION, KIND_REMINDER, gate, post_message, wamid_of
 from .models import WaqEvent, WaqLead, WaqPhone, WaqSettings
 
@@ -117,6 +117,31 @@ DEAL_NOT_UPDATED_NOTICE = "AI: КВАЛ, но стадия не изменена
 def deliver_alert(text):
     """Telegram alert queued from the webhook path (hooks.queue_alert)."""
     return alerts.send_alert(text)
+
+
+@shared_task(queue=QUEUE, acks_late=False, ignore_result=True)
+def deliver_trace(lead_id, text):
+    """One trace line (trace.py) to the flow's Telegram chat, with the deal link.
+
+    Re-checks the flow's conditions at send time. Never raises: the text has no
+    customer data, but a failed call is logged by type and HTTP status only.
+    """
+    try:
+        lead = WaqLead.objects.select_related("flow").filter(pk=lead_id).first()
+        if lead is None or not trace.active(lead):
+            return False
+        cfg = WaqSettings.objects.select_related("phone", "phone__line", "phone__line__portal").get(
+            pk=WaqSettings.SINGLETON_PK
+        )
+        url = notify.deal_url(cfg, lead)
+        message = f"{text}\nСделка {lead.deal_id}" + (f": {url}" if url else "")
+        sent = alerts.send_to_chat(message, lead.flow.notify_telegram_chat_id.strip())
+        if not sent:
+            logger.warning("waq: trace line for deal %s was not accepted by Telegram", lead.deal_id)
+        return bool(sent)
+    except Exception as exc:
+        logger.error("waq: trace line not sent for lead %s: %s", lead_id, alerts.error_brief(exc))
+        return False
 
 
 @shared_task(queue=QUEUE, acks_late=False, ignore_result=True)

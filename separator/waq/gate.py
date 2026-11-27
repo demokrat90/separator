@@ -27,7 +27,7 @@ import requests
 from django.db import transaction
 from django.utils import timezone
 
-from . import alerts, classify, flows, localtime
+from . import alerts, classify, flows, localtime, trace
 from .models import WaqEvent, WaqLead, WaqPhone, WaqSettings
 
 logger = logging.getLogger("django")
@@ -60,6 +60,8 @@ REASON_LEAD_CHANGED = "lead_changed"
 class GateResult:
     status: str  # "sent", "failed", "skipped" or one of the REASON_* values
     detail: str = ""
+    # "failed" only: Meta answered with a 4xx error (nothing was delivered).
+    definite: bool = False
 
     @property
     def sent(self):
@@ -181,7 +183,18 @@ def wamid_of(response):
 
 
 def gate(lead_id, kind):
-    """Check every rule and, if all pass, send the template. Returns GateResult."""
+    """Check every rule and, if all pass, send the template. Returns GateResult.
+
+    For a confirmation of a lead whose flow asks for it, a trace line is queued
+    after everything has committed (see trace.py); it never changes the result.
+    """
+    result = _gate(lead_id, kind)
+    if kind == KIND_CONFIRMATION:
+        trace.after_gate(lead_id, result)
+    return result
+
+
+def _gate(lead_id, kind):
     if kind not in (KIND_CONFIRMATION, KIND_REMINDER):
         raise ValueError(f"unknown kind {kind}")
     WaqSettings.load()  # make sure the row exists before locking it
@@ -364,7 +377,7 @@ def gate(lead_id, kind):
             f"{kind} send failed{'' if definite else ' (outcome unknown, may have been delivered)'}, "
             f"not retried (deal {deal_id}): {error[:500]}"
         )
-    return GateResult("failed", error)
+    return GateResult("failed", error, definite=definite)
 
 
 def is_definite_rejection(exc):
