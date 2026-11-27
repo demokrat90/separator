@@ -829,7 +829,8 @@ def test_gate_without_a_parked_status_queues_nothing(cfg, graph, queued_statuses
     lead = make_lead()
     with django_capture_on_commit_callbacks(execute=True) as callbacks:
         assert gate(lead.id, KIND_CONFIRMATION).status == "sent"
-    assert len(callbacks) == 1
+    # the parked-status replay and the journal row of the template
+    assert len(callbacks) == 2
     assert queued_statuses == []
 
 

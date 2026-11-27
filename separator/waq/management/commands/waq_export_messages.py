@@ -17,6 +17,15 @@ from separator.waq.models import WaqMessage
 
 COLUMNS = ["time_dubai", "deal_id", "direction", "kind", "type", "text", "wamid"]
 
+# A cell starting with one of these is a formula in Excel / Sheets (CSV injection).
+FORMULA_STARTS = ("=", "+", "-", "@", "\t", "\r")
+
+
+def safe_cell(text):
+    """The text for the CSV: prefixed with ' if it could be read as a formula
+    (the journal itself keeps the text as written)."""
+    return f"'{text}" if text and text.startswith(FORMULA_STARTS) else text
+
 
 def _day_start(value, option):
     try:
@@ -50,7 +59,8 @@ class Command(BaseCommand):
             queryset = queryset.filter(created_at__lt=_day_start(options["until"], "--until") + timedelta(days=1))
 
         dubai = ZoneInfo(localtime.DEFAULT_TZ)
-        writer = csv.writer(self.stdout, lineterminator="\n")
+        # "\r\n" makes csv quote any field with a bare CR or LF (no row split in Excel)
+        writer = csv.writer(self.stdout, lineterminator="\r\n")
         writer.writerow(COLUMNS)
         for row in queryset.order_by("deal_id", "created_at", "id").iterator():
             writer.writerow(
@@ -60,7 +70,7 @@ class Command(BaseCommand):
                     row.direction,
                     row.kind,
                     row.msg_type,
-                    row.text,
+                    safe_cell(row.text),
                     row.wamid,
                 ]
             )

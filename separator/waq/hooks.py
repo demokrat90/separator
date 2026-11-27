@@ -33,7 +33,11 @@ def publish(task, args):
             "max_retries": 0,
         }
     ) as connection:
-        task.apply_async(args=args, retry=False, connection=connection)
+        # The arguments may carry a customer's text or caption: keep them out of
+        # the task-sent / task-received events (their args/kwargs reprs).
+        task.apply_async(
+            args=args, retry=False, connection=connection, argsrepr="(redacted)", kwargsrepr="{}"
+        )
 
 
 def queue_alert(text):
@@ -98,8 +102,12 @@ def slim_message(message):
         "text": text,
         "payload": payload,
     }
-    if mtype in ("image", "audio", "video", "document", "sticker"):
-        media = message.get(mtype) or {}
+    if mtype in ("image", "audio", "voice", "video", "document", "sticker"):
+        media = message.get(mtype)
+        if mtype == "voice" and not isinstance(media, dict):
+            # Meta sends a voice note as `audio` (with voice: true); a `voice`
+            # type is read from its own section first, then from `audio`.
+            media = message.get("audio")
         if isinstance(media, dict):
             slim["media_id"] = media.get("id")
             slim["caption"] = media.get("caption")

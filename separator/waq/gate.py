@@ -347,8 +347,9 @@ def _gate(lead_id, kind):
                 if lead.state == WaqLead.STATE_CONFIRMATION_SENT:
                     fields["state"] = WaqLead.STATE_REMINDER_SENT
             _set(lead, **fields)
-            # The journal never changes the outcome (see journal.py).
-            journal.record_template(cfg, lead, kind, wamid)
+            # The journal never changes the outcome and runs no query here: it
+            # writes after the commit, from the payload that was sent (journal.py).
+            journal.record_template(cfg, lead, payload, wamid)
             if kind == KIND_CONFIRMATION:
                 # Meta may have reported this wamid before it was committed
                 # (the statuses webhook found no lead): replay it after commit.
