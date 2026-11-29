@@ -47,7 +47,7 @@ def template_row(lead, when=None):
         "template",
         "Hello, we got your request about Test Project.\n[Yes, please] [No, not me]",
         when or at(29, 21, 15),
-        "wamid.T1",
+        f"wamid.T{lead.id}",
     )
 
 
@@ -58,7 +58,9 @@ def bitrix(cfg, monkeypatch):
     and then raises (the answer was lost)."""
     from separator.bitrix import crest
 
-    state = SimpleNamespace(calls=[], errors={}, answers={}, comments={}, next_id=900, lose_add_answer=False)
+    state = SimpleNamespace(
+        calls=[], errors={}, answers={}, comments={}, next_id=900, lose_add_answer=False, hide_lost_add=False, page=50
+    )
     monkeypatch.setattr(tasks, "_app_instance", lambda cfg: SimpleNamespace(id="app-instance-1"))
 
     def fake_call_method(app, method, data=None, **kw):
@@ -70,7 +72,8 @@ def bitrix(cfg, monkeypatch):
             return state.answers[method]
         if method == "crm.timeline.comment.add":
             state.next_id += 1
-            state.comments[state.next_id] = (data["fields"]["ENTITY_ID"], data["fields"]["COMMENT"])
+            if not state.hide_lost_add:
+                state.comments[state.next_id] = (data["fields"]["ENTITY_ID"], data["fields"]["COMMENT"])
             if state.lose_add_answer:
                 raise TimeoutError("test answer lost")
             return {"result": state.next_id}
@@ -81,13 +84,16 @@ def bitrix(cfg, monkeypatch):
             return {"result": data["id"]}
         if method == "crm.timeline.comment.list":
             deal = data["filter"]["ENTITY_ID"]
-            return {
-                "result": [
-                    {"ID": str(cid), "COMMENT": text}
-                    for cid, (entity, text) in sorted(state.comments.items())
-                    if entity == deal
-                ]
-            }
+            items = [
+                {"ID": str(cid), "COMMENT": text}
+                for cid, (entity, text) in sorted(state.comments.items())
+                if entity == deal
+            ]
+            start = data.get("start", 0)
+            answer = {"result": items[start : start + state.page], "total": len(items)}
+            if start + state.page < len(items):
+                answer["next"] = start + state.page
+            return answer
         return {"result": True}
 
     monkeypatch.setattr(crest, "call_method", fake_call_method)
@@ -102,6 +108,20 @@ def crest_error(status, code=None):
         f"Failed to call bitrix: portal.example.test status {status}, response: {response} "
         f"method: crm.timeline.comment.update data:{{'COMMENT': '\"error\":\"NOT_FOUND\" {SECRET_TEXT}'}}"
     )
+
+
+def resume():
+    """Lift the pause a failed Bitrix call sets (as PAUSE_SECONDS passing would)."""
+    from django.core.cache import cache
+
+    cache.delete(transcript.PAUSE_KEY)
+
+
+def settle(lead):
+    """Let ADD_SETTLE_SECONDS pass after an unanswered add."""
+    event = transcript_event(lead)
+    event.data["add_attempted_at"] = "2000-01-01T00:00:00+00:00"
+    event.save()
 
 
 def methods(bitrix):
@@ -258,17 +278,7 @@ def test_a_new_id_from_bitrix_is_kept(cfg, bitrix):
     assert transcript_event(lead).data["comment_id"] == 777
 
 
-def test_an_update_answered_with_true_keeps_the_id(cfg, bitrix):
-    lead = make_lead()
-    template_row(lead)
-    transcript.sync(lead.id)
-    message(lead, "in", "inbound", "text", "Test reply", at(29, 21, 20), "wamid.I1")
-    bitrix.answers["crm.timeline.comment.update"] = {"result": True}
-    assert transcript.sync(lead.id) == transcript.UPDATED
-    assert transcript_event(lead).data["comment_id"] == 901
-
-
-@pytest.mark.parametrize("answer", [{}, {"result": 0}, {"result": None}, {"result": "x"}, None])
+@pytest.mark.parametrize("answer", [{}, {"result": 0}, {"result": None}, {"result": "x"}, {"result": True}, None])
 def test_an_update_without_an_id_is_not_taken_as_done(cfg, bitrix, answer):
     lead = make_lead()
     template_row(lead)
@@ -343,7 +353,36 @@ def test_a_transient_update_error_never_adds_a_second_comment(cfg, bitrix, error
     assert SECRET_TEXT not in caplog.text
     # The hash is not moved on: the next sync tries again.
     del bitrix.errors["crm.timeline.comment.update"]
+    resume()
     assert transcript.sync(lead.id) == transcript.UPDATED
+
+
+def test_a_sick_bitrix_pauses_every_sync(cfg, bitrix):
+    lead = make_lead()
+    other = make_lead()
+    template_row(lead)
+    template_row(other)
+    bitrix.errors["crm.timeline.comment.list"] = TimeoutError("test timeout")
+    assert transcript.sync(lead.id) == transcript.RETRY
+    calls = len(bitrix.calls)
+
+    assert transcript.sync(other.id) == transcript.RETRY
+    assert len(bitrix.calls) == calls  # no Bitrix call during the pause
+
+    del bitrix.errors["crm.timeline.comment.list"]
+    resume()
+    assert transcript.sync(other.id) == transcript.ADDED
+
+
+def test_a_refusal_of_one_request_does_not_pause_the_others(cfg, bitrix):
+    lead = make_lead()
+    other = make_lead()
+    template_row(lead)
+    template_row(other)
+    bitrix.errors["crm.timeline.comment.add"] = crest_error(400, "OWNER_NOT_FOUND")
+    assert transcript.sync(lead.id) == transcript.RETRY
+    del bitrix.errors["crm.timeline.comment.add"]
+    assert transcript.sync(other.id) == transcript.ADDED
 
 
 def test_a_lost_add_answer_is_adopted_not_duplicated(cfg, bitrix):
@@ -352,6 +391,7 @@ def test_a_lost_add_answer_is_adopted_not_duplicated(cfg, bitrix):
     bitrix.lose_add_answer = True
     assert transcript.sync(lead.id) == transcript.RETRY
     bitrix.lose_add_answer = False
+    resume()
     message(lead, "in", "inbound", "text", "Test reply", at(29, 21, 20), "wamid.I1")
 
     assert transcript.sync(lead.id) == transcript.UPDATED
@@ -360,6 +400,46 @@ def test_a_lost_add_answer_is_adopted_not_duplicated(cfg, bitrix):
     assert list(bitrix.comments) == [901]
     assert bitrix.comments[901][1].endswith("Test reply")
     assert transcript_event(lead).data["comment_id"] == 901
+
+
+def test_an_add_that_lands_late_is_waited_for_not_duplicated(cfg, bitrix):
+    lead = make_lead()
+    template_row(lead)
+    # The add timed out and Bitrix has not shown the comment yet.
+    bitrix.lose_add_answer = True
+    bitrix.hide_lost_add = True
+    assert transcript.sync(lead.id) == transcript.RETRY
+    bitrix.lose_add_answer = False
+    bitrix.hide_lost_add = False
+    resume()
+
+    assert transcript.sync(lead.id) == transcript.RETRY  # within ADD_SETTLE_SECONDS: no second add
+    assert methods(bitrix).count("crm.timeline.comment.add") == 1
+
+    settle(lead)
+    assert transcript.sync(lead.id) == transcript.ADDED
+    assert methods(bitrix).count("crm.timeline.comment.add") == 2
+
+
+def test_our_comment_is_found_on_a_later_page(cfg, bitrix):
+    lead = make_lead()
+    template_row(lead)
+    bitrix.page = 2
+    for cid in range(100, 105):
+        bitrix.comments[cid] = (lead.deal_id, f"Test manager note {cid}")
+    bitrix.comments[200] = (lead.deal_id, transcript.HEADER + "\n\nold text")
+    assert transcript.sync(lead.id) == transcript.UPDATED
+    assert transcript_event(lead).data["comment_id"] == 200
+    assert "crm.timeline.comment.add" not in methods(bitrix)
+
+
+@pytest.mark.parametrize("answer", [{}, None, {"result": None}, {"error": "TEST"}])
+def test_a_list_answer_without_a_list_adds_nothing(cfg, bitrix, answer):
+    lead = make_lead()
+    template_row(lead)
+    bitrix.answers["crm.timeline.comment.list"] = answer
+    assert transcript.sync(lead.id) == transcript.RETRY
+    assert "crm.timeline.comment.add" not in methods(bitrix)
 
 
 def test_a_failed_save_is_adopted_not_duplicated(cfg, bitrix, monkeypatch):
@@ -373,6 +453,7 @@ def test_a_failed_save_is_adopted_not_duplicated(cfg, bitrix, monkeypatch):
     monkeypatch.setattr(transcript, "_save", broken_save)
     assert transcript.sync(lead.id) == transcript.RETRY
     monkeypatch.setattr(transcript, "_save", real_save)
+    settle(lead)
 
     assert transcript.sync(lead.id) == transcript.UPDATED
     assert list(bitrix.comments) == [901]
@@ -421,7 +502,7 @@ def test_a_failed_add_is_retried_without_customer_text_anywhere(cfg, bitrix, cap
     failure = WaqEvent.objects.get(lead=lead, kind=WaqEvent.KIND_BITRIX_ERROR)
     assert failure.data["error"] == "transcript add: Exception (HTTP 400)"
     assert SECRET_TEXT not in caplog.text
-    assert not WaqEvent.objects.filter(lead=lead, kind=WaqEvent.KIND_TRANSCRIPT).exists()
+    assert not transcript_event(lead).data.get("comment_id")  # only the add attempt is marked
 
 
 def test_an_add_without_an_id_is_retried(cfg, bitrix):
@@ -429,7 +510,7 @@ def test_an_add_without_an_id_is_retried(cfg, bitrix):
     template_row(lead)
     bitrix.answers["crm.timeline.comment.add"] = {"result": True}
     assert transcript.sync(lead.id) == transcript.RETRY
-    assert not WaqEvent.objects.filter(lead=lead, kind=WaqEvent.KIND_TRANSCRIPT).exists()
+    assert not transcript_event(lead).data.get("comment_id")  # only the add attempt is marked
 
 
 def test_no_bitrix_line_is_a_failure(cfg, monkeypatch):
@@ -476,7 +557,7 @@ def test_stale_leads_are_the_ones_behind_their_journal(cfg, bitrix):
     old = make_lead()
     for lead in (synced, behind, never):
         message(lead, "out", "template", "template", "Test template", now, f"wamid.T{lead.id}")
-    message(old, "out", "template", "template", "Test template", now - timedelta(hours=49), "wamid.OLD")
+    message(old, "out", "template", "template", "Test template", now - timedelta(days=8), "wamid.OLD")
     transcript.sync(synced.id)
     transcript.sync(behind.id)
     message(behind, "in", "inbound", "text", "Test reply", now, "wamid.B1")

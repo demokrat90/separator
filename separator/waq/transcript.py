@@ -23,7 +23,13 @@ Rules:
   duplicated. A refused update adds a new comment only for NOT_FOUND (the
   comment was deleted); any other refusal (ACCESS_DENIED, ...) is a failure.
   Timeouts, 5xx and plan / token errors are retried and never add.
-- Bitrix calls time out after 10 s: the waq slot is shared with the bot.
+- Bitrix calls time out after 10 s, and after a timeout, a connection error, a
+  5xx or a plan / token refusal every sync skips Bitrix for PAUSE_SECONDS: the
+  waq slot is shared with the bot, a sick Bitrix costs it one slow call per
+  pause. The pause also lets a timed-out request finish on Bitrix's side before
+  anything is sent again.
+- After an add attempt without an answer no new add is made for
+  ADD_SETTLE_SECONDS: the first one may still land (it is then adopted).
 - A sync that was never queued (broker down) or ran out of retries is picked up
   by run_schedule (stale_lead_ids): the journal stays the source of truth.
 - Only one consumer of the waq queue (one worker, concurrency 1) is assumed.
@@ -46,11 +52,14 @@ MAX_COMMENT = 50000
 CUT_NOTE = "(середина переписки не поместилась; полная выгрузка: waq_export_messages)"
 OWNER_TYPE_DEAL = 2
 BITRIX_TIMEOUT_SECONDS = 10
-# Our comment is found among the deal's first comments (it is added with the
-# template, right after the deal is created): one page of crm.timeline.comment.list.
-LIST_PAGE = 50
+# Pages of crm.timeline.comment.list (50 each) searched for our comment. It is
+# added with the template, right after the deal is created: on the first page.
+MAX_LIST_PAGES = 10
 # run_schedule re-checks the leads whose journal moved this recently.
-RESYNC_WINDOW_HOURS = 48
+RESYNC_WINDOW_HOURS = 7 * 24
+PAUSE_KEY = "waq:transcript:bitrix-pause"
+PAUSE_SECONDS = 300
+ADD_SETTLE_SECONDS = 300
 
 OUT_LABELS = {
     WaqMessage.KIND_TEMPLATE: "Бот → клиенту, шаблон",
@@ -206,25 +215,85 @@ def _save(event, lead, comment_id, digest, last_message_id):
         event.save(update_fields=["data"])
 
 
+class UnexpectedAnswer(Exception):
+    """Bitrix answered 200 with something that is not a list of comments."""
+
+
 def _find_ours(call_method, appinstance, lead):
     """Id of our comment already in the deal (a lost answer, a failed save), or
-    None. Raises if Bitrix does not answer: then nothing may be added."""
-    answer = call_method(
-        appinstance,
-        "crm.timeline.comment.list",
-        {
-            "filter": {"ENTITY_ID": lead.deal_id, "ENTITY_TYPE": "deal"},
-            "select": ["ID", "COMMENT"],
-            "order": {"ID": "ASC"},
-        },
-        timeout=BITRIX_TIMEOUT_SECONDS,
-    )
-    for item in (answer or {}).get("result") or []:
-        if isinstance(item, dict) and str(item.get("COMMENT") or "").startswith(HEADER):
-            found = _comment_id({"result": item.get("ID")})
-            if found:
-                return found
-    return None
+    None. Raises if Bitrix does not give a proper answer: then nothing may be
+    added."""
+    start = 0
+    for _page in range(MAX_LIST_PAGES):
+        answer = call_method(
+            appinstance,
+            "crm.timeline.comment.list",
+            {
+                "filter": {"ENTITY_ID": lead.deal_id, "ENTITY_TYPE": "deal"},
+                "select": ["ID", "COMMENT"],
+                "order": {"ID": "ASC"},
+                "start": start,
+            },
+            timeout=BITRIX_TIMEOUT_SECONDS,
+        )
+        items = answer.get("result") if isinstance(answer, dict) else None
+        if not isinstance(items, list):
+            raise UnexpectedAnswer("crm.timeline.comment.list gave no list")
+        for item in items:
+            if isinstance(item, dict) and str(item.get("COMMENT") or "").startswith(HEADER):
+                found = _comment_id({"result": item.get("ID")})
+                if found:
+                    return found
+        next_start = answer.get("next")
+        if not isinstance(next_start, int) or next_start <= start:
+            return None
+        start = next_start
+    raise UnexpectedAnswer("our comment not found within the pages searched")
+
+
+# --------------------------------------------------------------------- pausing
+
+
+def _paused():
+    try:
+        from django.core.cache import cache
+
+        return bool(cache.get(PAUSE_KEY))
+    except Exception:
+        return False
+
+
+def _pause_if_sick(exc):
+    """Bitrix is slow, down or refusing the app (not a refusal of this one
+    request): every sync skips it for PAUSE_SECONDS."""
+    status = _http_status(exc)
+    if status is not None and status < 500 and status not in (401, 403):
+        return
+    try:
+        from django.core.cache import cache
+
+        cache.set(PAUSE_KEY, 1, PAUSE_SECONDS)
+    except Exception:
+        pass
+
+
+def _mark_add_attempt(event, lead, now):
+    data = {"deal_id": lead.deal_id, "comment_id": None, "add_attempted_at": now.isoformat()}
+    if event is None:
+        return WaqEvent.objects.create(lead=lead, kind=WaqEvent.KIND_TRANSCRIPT, data=data)
+    event.data = data
+    event.save(update_fields=["data"])
+    return event
+
+
+def _recent_add_attempt(data, now):
+    from datetime import datetime, timedelta
+
+    try:
+        attempted = datetime.fromisoformat(str(data.get("add_attempted_at") or ""))
+    except ValueError:
+        return False
+    return now - attempted < timedelta(seconds=ADD_SETTLE_SECONDS)
 
 
 def sync(lead_id):
@@ -253,10 +322,16 @@ def _sync(lead_id, may_adopt):
                 _save(event, lead, comment_id, digest, last_message_id)
             return UNCHANGED
 
+        if _paused():
+            logger.info("waq: transcript of deal %s waits: Bitrix calls are paused", lead.deal_id)
+            return RETRY
+
+        from django.utils import timezone
         from separator.bitrix.crest import call_method
 
         from . import tasks
 
+        now = timezone.now()
         cfg = (
             WaqSettings.objects.select_related("phone", "phone__line", "phone__line__portal")
             .filter(pk=WaqSettings.SINGLETON_PK)
@@ -282,6 +357,7 @@ def _sync(lead_id, may_adopt):
                 )
             except Exception as exc:
                 if _http_status(exc) != 400:
+                    _pause_if_sick(exc)
                     _record_failure(lead, "update", exc)
                     return RETRY
                 code = _bitrix_error_code(exc)
@@ -294,16 +370,18 @@ def _sync(lead_id, may_adopt):
             else:
                 # The id of the updated comment; a new one if it was bound to several items.
                 new_id = _comment_id(answer)
-                if new_id is None and (answer or {}).get("result") is not True:
+                if new_id is None:
                     _record_failure(lead, "update", "Bitrix gave no comment id")
                     return RETRY
-                _save(event, lead, new_id or comment_id, digest, last_message_id)
+                _save(event, lead, new_id, digest, last_message_id)
                 return UPDATED
 
         if may_adopt:
             try:
                 found = _find_ours(call_method, appinstance, lead)
             except Exception as exc:
+                if not isinstance(exc, UnexpectedAnswer):
+                    _pause_if_sick(exc)
                 _record_failure(lead, "list", exc)
                 return RETRY
             if found:
@@ -312,6 +390,11 @@ def _sync(lead_id, may_adopt):
                 _save(event, lead, found, "", 0)
                 return _sync(lead_id, may_adopt=False)
 
+        if may_adopt and _recent_add_attempt(data, now):
+            # The last add got no answer and may still land: wait, then adopt it.
+            logger.info("waq: transcript of deal %s waits for an unanswered add", lead.deal_id)
+            return RETRY
+        event = _mark_add_attempt(event, lead, now)
         try:
             answer = call_method(
                 appinstance,
@@ -320,6 +403,7 @@ def _sync(lead_id, may_adopt):
                 timeout=BITRIX_TIMEOUT_SECONDS,
             )
         except Exception as exc:
+            _pause_if_sick(exc)
             _record_failure(lead, "add", exc)
             return RETRY
         new_id = _comment_id(answer)
