@@ -42,7 +42,11 @@ def transcript_queued(monkeypatch):
     from separator.waq import transcript
 
     queued = []
-    monkeypatch.setattr(transcript, "_publish", queued.append)
+
+    def fake_publish(lead_id, retry=True):
+        queued.append(lead_id if retry else (lead_id, "no retry"))
+
+    monkeypatch.setattr(transcript, "_publish", fake_publish)
     return queued
 
 

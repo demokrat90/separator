@@ -18,14 +18,20 @@ Rules:
 - The comment carries customer text, and crest.call_method puts the request into
   its exception text: errors are logged and stored by type and HTTP status only.
 - An unchanged text is not sent again.
-- Bitrix refuses the update with 400 / 404 (the comment was deleted or cannot be
-  edited): a new comment is added and its id kept. Anything else (timeout, 5xx,
-  plan or token errors) is retried later by the task and never adds a second
-  comment.
+- Never a second comment: before any add the deal's comments are searched for
+  ours (by the header), so a lost answer or a failed save is adopted, not
+  duplicated. A refused update adds a new comment only for NOT_FOUND (the
+  comment was deleted); any other refusal (ACCESS_DENIED, ...) is a failure.
+  Timeouts, 5xx and plan / token errors are retried and never add.
+- Bitrix calls time out after 10 s: the waq slot is shared with the bot.
+- A sync that was never queued (broker down) or ran out of retries is picked up
+  by run_schedule (stale_lead_ids): the journal stays the source of truth.
+- Only one consumer of the waq queue (one worker, concurrency 1) is assumed.
 """
 
 import hashlib
 import logging
+import re
 from zoneinfo import ZoneInfo
 
 from . import alerts
@@ -37,8 +43,14 @@ TZ = ZoneInfo("Asia/Dubai")
 HEADER = "Переписка WhatsApp (комментарий ведёт бот, правки в нём затрутся)"
 # Bitrix stores the comment as text; a long dialogue keeps its latest messages.
 MAX_COMMENT = 50000
-CUT_NOTE = "(начало переписки не поместилось; полная выгрузка: waq_export_messages)"
+CUT_NOTE = "(середина переписки не поместилась; полная выгрузка: waq_export_messages)"
 OWNER_TYPE_DEAL = 2
+BITRIX_TIMEOUT_SECONDS = 10
+# Our comment is found among the deal's first comments (it is added with the
+# template, right after the deal is created): one page of crm.timeline.comment.list.
+LIST_PAGE = 50
+# run_schedule re-checks the leads whose journal moved this recently.
+RESYNC_WINDOW_HOURS = 48
 
 OUT_LABELS = {
     WaqMessage.KIND_TEMPLATE: "Бот → клиенту, шаблон",
@@ -84,23 +96,26 @@ def _block(row):
 
 
 def render(rows):
-    """The comment text for the journal rows (oldest first)."""
+    """The comment text for the journal rows (oldest first). Too long: the first
+    message (the template) and the latest ones stay, the middle is cut."""
     blocks = [_block(row) for row in rows]
     text = "\n\n".join([HEADER, *blocks])
     if len(text) <= MAX_COMMENT:
         return text
     room = MAX_COMMENT - len(HEADER) - len(CUT_NOTE) - 4
+    first = blocks[0][: room // 2]
+    room -= len(first) + 2
     kept = []
     size = 0
-    for block in reversed(blocks):
+    for block in reversed(blocks[1:]):
         size += len(block) + 2
         if size > room:
             break
         kept.append(block)
     kept.reverse()
-    if not kept:  # the latest message alone is longer than the limit
-        kept = [blocks[-1][:room]]
-    return "\n\n".join([HEADER, CUT_NOTE, *kept])
+    if not kept and len(blocks) > 1:  # the latest message alone is too long
+        kept = [blocks[-1][: max(room - 2, 0)]]
+    return "\n\n".join([HEADER, first, CUT_NOTE, *kept])
 
 
 def _digest(text):
@@ -110,18 +125,19 @@ def _digest(text):
 # -------------------------------------------------------------------- queueing
 
 
-def _publish(lead_id):
+def _publish(lead_id, retry=True):
     from . import hooks, tasks
 
-    hooks.publish(tasks.sync_transcript, [lead_id])
+    hooks.publish(tasks.sync_transcript, [lead_id] if retry else [lead_id, False])
 
 
-def queue(lead_id):
-    """Queue a sync of the lead's comment. Never raises."""
+def queue(lead_id, retry=True):
+    """Queue a sync of the lead's comment (retry=False: the task does not retry
+    by itself). Never raises."""
     if not lead_id:
         return
     try:
-        _publish(lead_id)
+        _publish(lead_id, retry)
     except Exception as exc:
         try:
             logger.error("waq: transcript sync not queued for lead %s: %s", lead_id, alerts.error_brief(exc))
@@ -147,14 +163,27 @@ def _record_failure(lead, step, exc_or_text):
 
 
 def _comment_id(answer):
+    """A positive comment id from a Bitrix answer, else None."""
     result = answer.get("result") if isinstance(answer, dict) else None
     if isinstance(result, bool):
         return None
     if isinstance(result, int):
-        return result
+        return result if result > 0 else None
     if isinstance(result, str) and result.isdigit():
-        return int(result)
+        return int(result) or None
     return None
+
+
+_ERROR_CODE = re.compile(r'"error"\s*:\s*"([A-Za-z0-9_]{1,64})"')
+
+
+def _bitrix_error_code(exc):
+    """Bitrix's error code from a crest exception ("...status 400, response:
+    {...} method: ... data:{...}"). Only the response part is searched: the
+    request data after " method: " carries customer text."""
+    head = str(exc).split(" method: ", 1)[0]
+    match = _ERROR_CODE.search(head)
+    return match.group(1) if match else None
 
 
 def _http_status(exc):
@@ -168,8 +197,8 @@ def _http_status(exc):
         return None
 
 
-def _save(event, lead, comment_id, digest):
-    data = {"deal_id": lead.deal_id, "comment_id": comment_id, "sha": digest}
+def _save(event, lead, comment_id, digest, last_message_id):
+    data = {"deal_id": lead.deal_id, "comment_id": comment_id, "sha": digest, "last_message_id": last_message_id}
     if event is None:
         WaqEvent.objects.create(lead=lead, kind=WaqEvent.KIND_TRANSCRIPT, data=data)
     else:
@@ -177,9 +206,34 @@ def _save(event, lead, comment_id, digest):
         event.save(update_fields=["data"])
 
 
+def _find_ours(call_method, appinstance, lead):
+    """Id of our comment already in the deal (a lost answer, a failed save), or
+    None. Raises if Bitrix does not answer: then nothing may be added."""
+    answer = call_method(
+        appinstance,
+        "crm.timeline.comment.list",
+        {
+            "filter": {"ENTITY_ID": lead.deal_id, "ENTITY_TYPE": "deal"},
+            "select": ["ID", "COMMENT"],
+            "order": {"ID": "ASC"},
+        },
+        timeout=BITRIX_TIMEOUT_SECONDS,
+    )
+    for item in (answer or {}).get("result") or []:
+        if isinstance(item, dict) and str(item.get("COMMENT") or "").startswith(HEADER):
+            found = _comment_id({"result": item.get("ID")})
+            if found:
+                return found
+    return None
+
+
 def sync(lead_id):
     """Write the lead's dialogue into its deal comment. Returns one of the
     result codes above; RETRY means a later attempt may succeed. Never raises."""
+    return _sync(lead_id, may_adopt=True)
+
+
+def _sync(lead_id, may_adopt):
     lead = None
     try:
         lead = WaqLead.objects.filter(pk=lead_id).first()
@@ -190,10 +244,13 @@ def sync(lead_id):
             return SKIPPED
         text = render(rows)
         digest = _digest(text)
+        last_message_id = max(row.pk for row in rows)
         event = WaqEvent.objects.filter(lead=lead, kind=WaqEvent.KIND_TRANSCRIPT).order_by("-id").first()
         data = event.data if event is not None and isinstance(event.data, dict) else {}
         comment_id = data.get("comment_id")
         if comment_id and data.get("sha") == digest:
+            if data.get("last_message_id") != last_message_id:
+                _save(event, lead, comment_id, digest, last_message_id)
             return UNCHANGED
 
         from separator.bitrix.crest import call_method
@@ -221,27 +278,46 @@ def sync(lead_id):
                         "ownerId": lead.deal_id,
                         "fields": {"COMMENT": text},
                     },
+                    timeout=BITRIX_TIMEOUT_SECONDS,
                 )
-                # Bitrix may answer with a new id (a comment bound to several items).
-                _save(event, lead, _comment_id(answer) or comment_id, digest)
-                return UPDATED
             except Exception as exc:
-                if _http_status(exc) not in (400, 404):
+                if _http_status(exc) != 400:
                     _record_failure(lead, "update", exc)
                     return RETRY
-                # The comment is gone or cannot be edited: a new one below.
-                logger.warning(
-                    "waq: transcript comment %s of deal %s refused (%s), adding a new one",
-                    comment_id,
-                    lead.deal_id,
-                    alerts.error_brief(exc),
-                )
+                code = _bitrix_error_code(exc)
+                if code != "NOT_FOUND":
+                    _record_failure(lead, "update", f"{alerts.error_brief(exc)} {code or 'no code'}")
+                    return FAILED
+                # The comment was deleted: a new one below.
+                logger.warning("waq: transcript comment %s of deal %s is gone, adding a new one", comment_id, lead.deal_id)
+                comment_id = None
+            else:
+                # The id of the updated comment; a new one if it was bound to several items.
+                new_id = _comment_id(answer)
+                if new_id is None and (answer or {}).get("result") is not True:
+                    _record_failure(lead, "update", "Bitrix gave no comment id")
+                    return RETRY
+                _save(event, lead, new_id or comment_id, digest, last_message_id)
+                return UPDATED
+
+        if may_adopt:
+            try:
+                found = _find_ours(call_method, appinstance, lead)
+            except Exception as exc:
+                _record_failure(lead, "list", exc)
+                return RETRY
+            if found:
+                # Ours is already there: adopt it and write the current text over
+                # it (once: an adopted comment that is gone gets a new one).
+                _save(event, lead, found, "", 0)
+                return _sync(lead_id, may_adopt=False)
 
         try:
             answer = call_method(
                 appinstance,
                 "crm.timeline.comment.add",
                 {"fields": {"ENTITY_ID": lead.deal_id, "ENTITY_TYPE": "deal", "COMMENT": text}},
+                timeout=BITRIX_TIMEOUT_SECONDS,
             )
         except Exception as exc:
             _record_failure(lead, "add", exc)
@@ -249,8 +325,8 @@ def sync(lead_id):
         new_id = _comment_id(answer)
         if new_id is None:
             _record_failure(lead, "add", "Bitrix gave no comment id")
-            return FAILED
-        _save(event, lead, new_id, digest)
+            return RETRY
+        _save(event, lead, new_id, digest, last_message_id)
         return ADDED
     except Exception as exc:
         if lead is not None:
@@ -258,3 +334,28 @@ def sync(lead_id):
         else:
             logger.error("waq: transcript sync failed for lead %s: %s", lead_id, alerts.error_brief(exc))
         return RETRY
+
+
+def stale_lead_ids(now):
+    """Leads whose journal moved in the last RESYNC_WINDOW_HOURS and whose deal
+    comment does not yet hold the latest journal row (never synced, broker down,
+    retries used up)."""
+    from datetime import timedelta
+
+    from django.db.models import Max
+
+    since = now - timedelta(hours=RESYNC_WINDOW_HOURS)
+    latest = dict(
+        WaqMessage.objects.filter(lead__isnull=False, lead__deal_id__isnull=False)
+        .values("lead_id")
+        .annotate(last=Max("id"), moved=Max("created_at"))
+        .filter(moved__gte=since)
+        .values_list("lead_id", "last")
+    )
+    if not latest:
+        return []
+    synced = {}
+    for event in WaqEvent.objects.filter(kind=WaqEvent.KIND_TRANSCRIPT, lead_id__in=list(latest)).order_by("id"):
+        data = event.data if isinstance(event.data, dict) else {}
+        synced[event.lead_id] = data.get("last_message_id")
+    return sorted(lead_id for lead_id, last in latest.items() if synced.get(lead_id) != last)

@@ -156,11 +156,17 @@ TRANSCRIPT_RETRY_SECONDS = (120, 600, 1800)
 
 
 @shared_task(bind=True, queue=QUEUE, acks_late=False, ignore_result=True, max_retries=len(TRANSCRIPT_RETRY_SECONDS))
-def sync_transcript(self, lead_id):
+def sync_transcript(self, lead_id, retry=True):
     """The deal's dialogue comment, rebuilt from the journal (transcript.py).
-    Runs on the waq queue (one slot): syncs of one lead never overlap."""
+    Runs on the waq queue (one slot): syncs of one lead never overlap. The
+    run_schedule sweep queues it with retry=False (it comes back itself)."""
     result = transcript.sync(lead_id)
-    if result == transcript.RETRY and not self.request.called_directly and self.request.retries < self.max_retries:
+    if (
+        retry
+        and result == transcript.RETRY
+        and not self.request.called_directly
+        and self.request.retries < self.max_retries
+    ):
         raise self.retry(
             countdown=TRANSCRIPT_RETRY_SECONDS[self.request.retries], argsrepr="(redacted)", kwargsrepr="{}"
         )
@@ -196,6 +202,7 @@ def run_schedule():
         _comment_silence(cfg, now)
     closed = _close_after_reply(cfg, now)
     _notice_undelivered(cfg, now)
+    _resync_transcripts(now)
 
     if not cfg.reminder_enabled:
         return {"no_answer": expired, "closed_after_reply": closed, "reminders": "disabled"}
@@ -218,6 +225,16 @@ def run_schedule():
         status = gate(lead.id, KIND_REMINDER).status
         outcomes[status] = outcomes.get(status, 0) + 1
     return {"no_answer": expired, "closed_after_reply": closed, **outcomes}
+
+
+def _resync_transcripts(now):
+    """Deal dialogue comments behind their journal (a sync never queued or out
+    of retries): queued again, without retries. Never raises."""
+    try:
+        for lead_id in transcript.stale_lead_ids(now):
+            transcript.queue(lead_id, retry=False)
+    except Exception as exc:
+        logger.error("waq: transcript resync failed: %s", alerts.error_brief(exc))
 
 
 def _flow_lead_q():
