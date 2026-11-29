@@ -15,7 +15,7 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from . import alerts, classify, flows, hooks, journal, localtime, notify, trace
+from . import alerts, classify, flows, hooks, journal, localtime, notify, trace, transcript
 from .gate import KIND_CONFIRMATION, KIND_REMINDER, gate, post_message, wamid_of
 from .models import WaqEvent, WaqLead, WaqPhone, WaqSettings
 
@@ -148,6 +148,23 @@ def deliver_trace(lead_id, text):
     except Exception as exc:
         logger.error("waq: trace line not sent for lead %s: %s", lead_id, alerts.error_brief(exc))
         return False
+
+
+# Later attempts of a deal dialogue comment that Bitrix did not take (timeout,
+# 5xx, the plan switched REST off): seconds before each retry.
+TRANSCRIPT_RETRY_SECONDS = (120, 600, 1800)
+
+
+@shared_task(bind=True, queue=QUEUE, acks_late=False, ignore_result=True, max_retries=len(TRANSCRIPT_RETRY_SECONDS))
+def sync_transcript(self, lead_id):
+    """The deal's dialogue comment, rebuilt from the journal (transcript.py).
+    Runs on the waq queue (one slot): syncs of one lead never overlap."""
+    result = transcript.sync(lead_id)
+    if result == transcript.RETRY and not self.request.called_directly and self.request.retries < self.max_retries:
+        raise self.retry(
+            countdown=TRANSCRIPT_RETRY_SECONDS[self.request.retries], argsrepr="(redacted)", kwargsrepr="{}"
+        )
+    return result
 
 
 @shared_task(queue=QUEUE, acks_late=False, ignore_result=True)

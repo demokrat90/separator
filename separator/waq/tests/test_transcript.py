@@ -1,0 +1,334 @@
+"""The deal's dialogue comment (transcript.py): queued after each journal row,
+rendered from the journal, added once and then updated in place, never a
+second comment on a transient error, no customer text in logs or events.
+All names, numbers and texts are fictional."""
+
+import logging
+from datetime import datetime, timezone as dt_timezone
+from types import SimpleNamespace
+
+import pytest
+
+from separator.waq import tasks, transcript
+from separator.waq.gate import KIND_CONFIRMATION, gate
+from separator.waq.models import WaqEvent, WaqMessage
+
+from .conftest import make_lead
+
+pytestmark = pytest.mark.django_db
+
+SECRET_TEXT = "Test customer question 4711"
+
+
+def at(day, hour, minute):
+    """A UTC moment; shown in the comment in Dubai time (UTC+4)."""
+    return datetime(2026, 11, day, hour, minute, tzinfo=dt_timezone.utc)
+
+
+def message(lead, direction, kind, msg_type, text, when, wamid):
+    row = WaqMessage.objects.create(
+        lead=lead,
+        deal_id=lead.deal_id,
+        direction=direction,
+        kind=kind,
+        msg_type=msg_type,
+        text=text,
+        wamid=wamid,
+    )
+    WaqMessage.objects.filter(pk=row.pk).update(created_at=when)
+    return row
+
+
+def template_row(lead, when=None):
+    return message(
+        lead,
+        "out",
+        "template",
+        "template",
+        "Hello, we got your request about Test Project.\n[Yes, please] [No, not me]",
+        when or at(29, 21, 15),
+        "wamid.T1",
+    )
+
+
+@pytest.fixture
+def bitrix(cfg, monkeypatch):
+    """Recorded Bitrix calls; `errors[method]` raises, `answers[method]` replies."""
+    from separator.bitrix import crest
+
+    state = SimpleNamespace(calls=[], errors={}, answers={}, next_id=900)
+    monkeypatch.setattr(tasks, "_app_instance", lambda cfg: SimpleNamespace(id="app-instance-1"))
+
+    def fake_call_method(app, method, data=None, **kw):
+        state.calls.append((method, data))
+        if method in state.errors:
+            raise state.errors[method]
+        if method in state.answers:
+            return state.answers[method]
+        if method == "crm.timeline.comment.add":
+            state.next_id += 1
+            return {"result": state.next_id}
+        if method == "crm.timeline.comment.update":
+            return {"result": data["id"]}
+        return {"result": True}
+
+    monkeypatch.setattr(crest, "call_method", fake_call_method)
+    return state
+
+
+def crest_error(status):
+    # The shape crest.call_method raises: the request (with customer text) is in it.
+    return Exception(
+        f"Failed to call bitrix: portal.example.test status {status}, response: {{}} "
+        f"method: crm.timeline.comment.update data:{{'COMMENT': '{SECRET_TEXT}'}}"
+    )
+
+
+def transcript_event(lead):
+    return WaqEvent.objects.get(lead=lead, kind=WaqEvent.KIND_TRANSCRIPT)
+
+
+# --------------------------------------------------------------------- queueing
+
+
+def test_every_journal_row_queues_its_lead(cfg, graph, django_capture_on_commit_callbacks, transcript_queued):
+    lead = make_lead()
+    with django_capture_on_commit_callbacks(execute=True):
+        assert gate(lead.id, KIND_CONFIRMATION).sent
+    assert WaqMessage.objects.filter(lead=lead).count() == 1
+    assert transcript_queued == [lead.id]
+
+
+def test_a_failed_journal_write_queues_nothing(cfg, graph, django_capture_on_commit_callbacks, transcript_queued, monkeypatch):
+    def broken(*args, **kwargs):
+        raise RuntimeError("test journal failure")
+
+    monkeypatch.setattr(WaqMessage.objects, "bulk_create", broken)
+    lead = make_lead()
+    with django_capture_on_commit_callbacks(execute=True):
+        assert gate(lead.id, KIND_CONFIRMATION).sent
+    assert transcript_queued == []
+
+
+def test_a_broken_broker_never_reaches_the_bot(cfg, graph, django_capture_on_commit_callbacks, monkeypatch):
+    def broker_down(lead_id):
+        raise ConnectionError("test broker down")
+
+    monkeypatch.setattr(transcript, "_publish", broker_down)
+    lead = make_lead()
+    with django_capture_on_commit_callbacks(execute=True):
+        assert gate(lead.id, KIND_CONFIRMATION).sent
+    assert WaqMessage.objects.filter(lead=lead).count() == 1
+
+
+# -------------------------------------------------------------------- rendering
+
+
+def test_render_shows_the_whole_dialogue_in_dubai_time(cfg):
+    lead = make_lead()
+    template_row(lead)
+    message(lead, "in", "inbound", "button", "Yes, please", at(29, 21, 20), "wamid.I1")
+    message(lead, "out", "reply", "text", "Test bot answer", at(29, 21, 21), "wamid.R1")
+    message(lead, "in", "inbound", "image", "", at(29, 21, 30), "wamid.I2")
+    message(lead, "out", "clarify", "interactive", "Test clarify\n[Yes] [No]", at(29, 21, 31), "wamid.C1")
+    message(lead, "in", "inbound", "location", "", at(29, 21, 40), "wamid.I3")
+
+    text = transcript.render(list(WaqMessage.objects.filter(lead=lead).order_by("created_at", "id")))
+    assert text == "\n\n".join(
+        [
+            transcript.HEADER,
+            "30.11 01:15 Бот → клиенту, шаблон\nHello, we got your request about Test Project.\n[Yes, please] [No, not me]",
+            "30.11 01:20 Клиент, кнопка\nYes, please",
+            "30.11 01:21 Бот → клиенту\nTest bot answer",
+            "30.11 01:30 Клиент, фото\n(без текста)",
+            "30.11 01:31 Бот → клиенту, переспрос\nTest clarify\n[Yes] [No]",
+            "30.11 01:40 Клиент, location\n(без текста)",
+        ]
+    )
+
+
+def test_a_long_dialogue_keeps_its_latest_messages(cfg, monkeypatch):
+    monkeypatch.setattr(transcript, "MAX_COMMENT", 400)
+    lead = make_lead()
+    for index in range(20):
+        message(lead, "in", "inbound", "text", f"Test message {index:02d}", at(29, 21, index), f"wamid.L{index}")
+    text = transcript.render(list(WaqMessage.objects.filter(lead=lead).order_by("created_at", "id")))
+    assert len(text) <= 400
+    assert text.startswith(f"{transcript.HEADER}\n\n{transcript.CUT_NOTE}")
+    assert "Test message 19" in text
+    assert "Test message 00" not in text
+
+
+def test_one_huge_message_is_cut_to_the_limit(cfg, monkeypatch):
+    monkeypatch.setattr(transcript, "MAX_COMMENT", 400)
+    lead = make_lead()
+    message(lead, "in", "inbound", "text", "x" * 1000, at(29, 21, 1), "wamid.H1")
+    text = transcript.render(list(WaqMessage.objects.filter(lead=lead)))
+    assert len(text) <= 400
+    assert transcript.CUT_NOTE in text
+
+
+# ------------------------------------------------------------------------- sync
+
+
+def test_first_sync_adds_one_comment_to_the_deal(cfg, bitrix):
+    lead = make_lead()
+    template_row(lead)
+
+    assert transcript.sync(lead.id) == transcript.ADDED
+
+    ((method, data),) = bitrix.calls
+    assert method == "crm.timeline.comment.add"
+    assert data["fields"]["ENTITY_TYPE"] == "deal"
+    assert data["fields"]["ENTITY_ID"] == lead.deal_id
+    assert "Hello, we got your request about Test Project." in data["fields"]["COMMENT"]
+    event = transcript_event(lead)
+    assert event.data["comment_id"] == 901
+    assert event.data["deal_id"] == lead.deal_id
+
+
+def test_same_text_is_not_sent_again(cfg, bitrix):
+    lead = make_lead()
+    template_row(lead)
+    transcript.sync(lead.id)
+    assert transcript.sync(lead.id) == transcript.UNCHANGED
+    assert len(bitrix.calls) == 1
+
+
+def test_a_new_message_updates_the_same_comment(cfg, bitrix):
+    lead = make_lead()
+    template_row(lead)
+    transcript.sync(lead.id)
+    message(lead, "in", "inbound", "button", "Yes, please", at(29, 21, 20), "wamid.I1")
+
+    assert transcript.sync(lead.id) == transcript.UPDATED
+
+    method, data = bitrix.calls[-1]
+    assert method == "crm.timeline.comment.update"
+    assert data["id"] == 901
+    assert (data["ownerTypeId"], data["ownerId"]) == (2, lead.deal_id)
+    assert data["fields"]["COMMENT"].endswith("30.11 01:20 Клиент, кнопка\nYes, please")
+    assert WaqEvent.objects.filter(lead=lead, kind=WaqEvent.KIND_TRANSCRIPT).count() == 1
+
+
+def test_a_new_id_from_bitrix_is_kept(cfg, bitrix):
+    lead = make_lead()
+    template_row(lead)
+    transcript.sync(lead.id)
+    message(lead, "in", "inbound", "text", "Test reply", at(29, 21, 20), "wamid.I1")
+    bitrix.answers["crm.timeline.comment.update"] = {"result": 777}
+    transcript.sync(lead.id)
+    assert transcript_event(lead).data["comment_id"] == 777
+
+
+@pytest.mark.parametrize("status", [400, 404])
+def test_a_refused_update_adds_a_new_comment(cfg, bitrix, status):
+    lead = make_lead()
+    template_row(lead)
+    transcript.sync(lead.id)
+    message(lead, "in", "inbound", "text", "Test reply", at(29, 21, 20), "wamid.I1")
+    bitrix.errors["crm.timeline.comment.update"] = crest_error(status)
+
+    assert transcript.sync(lead.id) == transcript.ADDED
+
+    assert [method for method, _ in bitrix.calls] == [
+        "crm.timeline.comment.add",
+        "crm.timeline.comment.update",
+        "crm.timeline.comment.add",
+    ]
+    assert transcript_event(lead).data["comment_id"] == 902
+
+
+@pytest.mark.parametrize(
+    "error",
+    [crest_error(500), crest_error(401), TimeoutError("test timeout"), Exception(f"Unauthorized error: {SECRET_TEXT}")],
+)
+def test_a_transient_update_error_never_adds_a_second_comment(cfg, bitrix, error, caplog):
+    lead = make_lead()
+    template_row(lead)
+    transcript.sync(lead.id)
+    message(lead, "in", "inbound", "text", SECRET_TEXT, at(29, 21, 20), "wamid.I1")
+    bitrix.errors["crm.timeline.comment.update"] = error
+
+    with caplog.at_level(logging.INFO):
+        assert transcript.sync(lead.id) == transcript.RETRY
+
+    assert [method for method, _ in bitrix.calls].count("crm.timeline.comment.add") == 1
+    failure = WaqEvent.objects.get(lead=lead, kind=WaqEvent.KIND_BITRIX_ERROR)
+    assert failure.data["error"].startswith("transcript update: ")
+    assert SECRET_TEXT not in str(failure.data)
+    assert SECRET_TEXT not in caplog.text
+    # The hash is not moved on: the next sync tries again.
+    del bitrix.errors["crm.timeline.comment.update"]
+    assert transcript.sync(lead.id) == transcript.UPDATED
+
+
+def test_a_failed_add_is_retried_without_customer_text_anywhere(cfg, bitrix, caplog):
+    lead = make_lead()
+    message(lead, "in", "inbound", "text", SECRET_TEXT, at(29, 21, 20), "wamid.I1")
+    bitrix.errors["crm.timeline.comment.add"] = Exception(
+        f"Failed to call bitrix: portal.example.test status 400, response: {{}} data:{SECRET_TEXT}"
+    )
+
+    with caplog.at_level(logging.INFO):
+        assert transcript.sync(lead.id) == transcript.RETRY
+
+    failure = WaqEvent.objects.get(lead=lead, kind=WaqEvent.KIND_BITRIX_ERROR)
+    assert failure.data["error"] == "transcript add: Exception (HTTP 400)"
+    assert SECRET_TEXT not in caplog.text
+    assert not WaqEvent.objects.filter(lead=lead, kind=WaqEvent.KIND_TRANSCRIPT).exists()
+
+
+def test_an_add_without_an_id_is_a_failure(cfg, bitrix):
+    lead = make_lead()
+    template_row(lead)
+    bitrix.answers["crm.timeline.comment.add"] = {"result": True}
+    assert transcript.sync(lead.id) == transcript.FAILED
+    assert not WaqEvent.objects.filter(lead=lead, kind=WaqEvent.KIND_TRANSCRIPT).exists()
+
+
+def test_no_bitrix_line_is_a_failure(cfg, monkeypatch):
+    monkeypatch.setattr(tasks, "_app_instance", lambda cfg: None)
+    lead = make_lead()
+    template_row(lead)
+    assert transcript.sync(lead.id) == transcript.FAILED
+    assert WaqEvent.objects.filter(lead=lead, kind=WaqEvent.KIND_BITRIX_ERROR).exists()
+
+
+def test_nothing_to_sync(cfg, bitrix):
+    lead = make_lead()
+    assert transcript.sync(lead.id) == transcript.SKIPPED
+    assert transcript.sync(999999) == transcript.SKIPPED
+    assert bitrix.calls == []
+
+
+def test_only_the_leads_own_rows(cfg, bitrix):
+    lead = make_lead()
+    other = make_lead()
+    template_row(lead)
+    message(other, "in", "inbound", "text", "Test other customer", at(29, 21, 20), "wamid.O1")
+    transcript.sync(lead.id)
+    ((_, data),) = bitrix.calls
+    assert "Test other customer" not in data["fields"]["COMMENT"]
+
+
+# ------------------------------------------------------------------------- task
+
+
+def test_the_task_retries_a_retry_result(cfg, monkeypatch):
+    calls = []
+    monkeypatch.setattr(transcript, "sync", lambda lead_id: calls.append(lead_id) or transcript.RETRY)
+    tasks.sync_transcript.apply(args=[5])
+    assert calls == [5] * (1 + len(tasks.TRANSCRIPT_RETRY_SECONDS))
+
+
+def test_the_task_does_not_retry_other_results(cfg, monkeypatch):
+    calls = []
+    monkeypatch.setattr(transcript, "sync", lambda lead_id: calls.append(lead_id) or transcript.FAILED)
+    tasks.sync_transcript.apply(args=[5])
+    assert calls == [5]
+
+
+def test_a_direct_call_never_retries(cfg, monkeypatch):
+    monkeypatch.setattr(transcript, "sync", lambda lead_id: transcript.RETRY)
+    assert tasks.sync_transcript(5) == transcript.RETRY

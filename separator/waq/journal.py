@@ -57,11 +57,22 @@ def _row(lead, direction, kind, wamid="", msg_type="", text="", media_id=""):
 
 def _write(build):
     """Build the row (may query) and insert it, all in a transaction of its own.
-    A duplicate (direction, wamid) is skipped by the database. Never raises."""
+    A duplicate (direction, wamid) is skipped by the database. Then the deal's
+    dialogue comment is queued for a rebuild (transcript.py). Never raises."""
     try:
         with transaction.atomic():
             row = build()
             WaqMessage.objects.bulk_create([row], ignore_conflicts=True)
+    except Exception as exc:
+        try:
+            _log_failure(exc)
+        except Exception:
+            pass
+        return
+    try:
+        from . import transcript
+
+        transcript.queue(row.lead_id)
     except Exception as exc:
         try:
             _log_failure(exc)

@@ -36,6 +36,17 @@ def clean_cache():
 
 
 @pytest.fixture(autouse=True)
+def transcript_queued(monkeypatch):
+    # Every journal row queues a rebuild of the deal's dialogue comment; the
+    # broker is not under test: the lead ids queued are recorded here.
+    from separator.waq import transcript
+
+    queued = []
+    monkeypatch.setattr(transcript, "_publish", queued.append)
+    return queued
+
+
+@pytest.fixture(autouse=True)
 def no_waba_subscription(monkeypatch):
     # Waba post_save queues a Graph subscription on commit; not under test here.
     from separator.waba import tasks as waba_tasks

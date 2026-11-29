@@ -345,6 +345,7 @@ class WaqEvent(models.Model):
     KIND_MISCONFIGURED = "misconfigured"
     KIND_QUEUE_ERROR = "queue_error"
     KIND_NOTIFY_ERROR = "notify_error"  # a flow notification (Bitrix / Telegram) failed
+    KIND_TRANSCRIPT = "transcript"  # the deal comment with the dialogue: its id and text hash
 
     lead = models.ForeignKey(
         WaqLead, on_delete=models.SET_NULL, null=True, blank=True, related_name="events"
