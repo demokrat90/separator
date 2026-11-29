@@ -59,12 +59,14 @@ def bitrix(cfg, monkeypatch):
     from separator.bitrix import crest
 
     state = SimpleNamespace(
-        calls=[], errors={}, answers={}, comments={}, next_id=900, lose_add_answer=False, hide_lost_add=False, page=50
+        calls=[], users=[], errors={}, answers={}, comments={}, next_id=900, lose_add_answer=False,
+        hide_lost_add=False, page=50,
     )
     monkeypatch.setattr(tasks, "_app_instance", lambda cfg: SimpleNamespace(id="app-instance-1"))
 
     def fake_call_method(app, method, data=None, **kw):
         state.calls.append((method, data))
+        state.users.append(kw.get("b24_user_id"))
         assert kw.get("timeout") == transcript.BITRIX_TIMEOUT_SECONDS
         if method in state.errors:
             raise state.errors[method]
@@ -433,6 +435,54 @@ def test_our_comment_is_found_on_a_later_page(cfg, bitrix):
     assert "crm.timeline.comment.add" not in methods(bitrix)
 
 
+def test_a_deal_with_many_comments_still_gets_ours(cfg, bitrix, monkeypatch):
+    monkeypatch.setattr(transcript, "MAX_LIST_PAGES", 2)
+    lead = make_lead()
+    template_row(lead)
+    bitrix.page = 2
+    for cid in range(100, 110):
+        bitrix.comments[cid] = (lead.deal_id, f"Test manager note {cid}")
+    assert transcript.sync(lead.id) == transcript.ADDED
+    assert methods(bitrix).count("crm.timeline.comment.list") == 2
+
+
+def test_every_call_of_a_deal_goes_as_one_bitrix_user(cfg, bitrix, monkeypatch):
+    seen = []
+
+    def pick(appinstance, stored):
+        seen.append(stored)
+        return stored or 7
+
+    monkeypatch.setattr(transcript, "_rest_user_id", pick)
+    lead = make_lead()
+    template_row(lead)
+    transcript.sync(lead.id)
+    message(lead, "in", "inbound", "text", "Test reply", at(29, 21, 20), "wamid.I1")
+    transcript.sync(lead.id)
+    assert set(bitrix.users) == {7}
+    assert seen == [None, 7]  # the author is kept and asked for again
+    assert transcript_event(lead).data["b24_user_id"] == 7
+
+
+def test_the_rest_user_is_the_stored_author_else_the_first_admin(cfg):
+    from separator.bitrix.models import AppInstance, Bitrix, Credential, User
+
+    portal = Bitrix.objects.create(domain="portal.example.test", member_id="test-member")
+    app_instance = AppInstance.objects.create(portal=portal, auth_status="L")
+    plain = User.objects.create(bitrix=portal, user_id=5, admin=False)
+    first = User.objects.create(bitrix=portal, user_id=9, admin=True)
+    second = User.objects.create(bitrix=portal, user_id=3, admin=True)
+    tokenless = User.objects.create(bitrix=portal, user_id=4, admin=True)
+    for user in (plain, first, second):
+        Credential.objects.create(app_instance=app_instance, user=user, access_token="test", refresh_token="test")
+    del tokenless
+
+    assert transcript._rest_user_id(app_instance, None) == first.id
+    assert transcript._rest_user_id(app_instance, second.id) == second.id
+    assert transcript._rest_user_id(app_instance, 999999) == first.id
+    assert transcript._rest_user_id(SimpleNamespace(id="no-portal"), None) is None
+
+
 @pytest.mark.parametrize("answer", [{}, None, {"result": None}, {"error": "TEST"}])
 def test_a_list_answer_without_a_list_adds_nothing(cfg, bitrix, answer):
     lead = make_lead()
@@ -562,7 +612,7 @@ def test_stale_leads_are_the_ones_behind_their_journal(cfg, bitrix):
     transcript.sync(behind.id)
     message(behind, "in", "inbound", "text", "Test reply", now, "wamid.B1")
 
-    assert transcript.stale_lead_ids(now) == sorted([behind.id, never.id])
+    assert transcript.stale_lead_ids(now) == sorted([behind.id, never.id], reverse=True)
 
 
 def test_run_schedule_queues_stale_leads_without_retries(cfg, bitrix, transcript_queued):
@@ -572,6 +622,25 @@ def test_run_schedule_queues_stale_leads_without_retries(cfg, bitrix, transcript
     message(lead, "out", "template", "template", "Test template", timezone.now(), "wamid.T1")
     tasks.run_schedule()
     assert transcript_queued == [(lead.id, "no retry")]
+
+
+def test_run_schedule_queues_at_most_a_batch_and_stops_on_a_sick_broker(cfg, monkeypatch):
+    published = []
+    monkeypatch.setattr(transcript, "stale_lead_ids", lambda now: list(range(100, 150)))
+
+    monkeypatch.setattr(transcript, "_publish", lambda lead_id, retry=True: published.append(lead_id))
+    tasks.run_schedule()
+    assert published == list(range(100, 100 + transcript.MAX_RESYNC_PER_RUN))
+
+    published.clear()
+
+    def sick(lead_id, retry=True):
+        published.append(lead_id)
+        raise ConnectionError("test broker down")
+
+    monkeypatch.setattr(transcript, "_publish", sick)
+    tasks.run_schedule()
+    assert published == [100]
 
 
 def test_a_broken_resync_never_breaks_the_schedule(cfg, monkeypatch):

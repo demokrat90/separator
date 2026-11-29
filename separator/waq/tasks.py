@@ -231,8 +231,9 @@ def _resync_transcripts(now):
     """Deal dialogue comments behind their journal (a sync never queued or out
     of retries): queued again, without retries. Never raises."""
     try:
-        for lead_id in transcript.stale_lead_ids(now):
-            transcript.queue(lead_id, retry=False)
+        for lead_id in transcript.stale_lead_ids(now)[: transcript.MAX_RESYNC_PER_RUN]:
+            if not transcript.queue(lead_id, retry=False):
+                break  # the broker is sick: the next run tries again
     except Exception as exc:
         logger.error("waq: transcript resync failed: %s", alerts.error_brief(exc))
 

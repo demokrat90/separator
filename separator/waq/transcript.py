@@ -33,6 +33,9 @@ Rules:
 - A sync that was never queued (broker down) or ran out of retries is picked up
   by run_schedule (stale_lead_ids): the journal stays the source of truth.
 - Only one consumer of the waq queue (one worker, concurrency 1) is assumed.
+- Every call of one deal's sync goes as one Bitrix user (the author of the
+  comment, kept in the event): crest would otherwise repeat a failed POST as the
+  next admin (a second add), and only the author may update a comment.
 """
 
 import hashlib
@@ -59,7 +62,9 @@ MAX_LIST_PAGES = 10
 RESYNC_WINDOW_HOURS = 7 * 24
 PAUSE_KEY = "waq:transcript:bitrix-pause"
 PAUSE_SECONDS = 300
-ADD_SETTLE_SECONDS = 300
+ADD_SETTLE_SECONDS = 900
+# run_schedule queues at most this many lagging deals per run.
+MAX_RESYNC_PER_RUN = 20
 
 OUT_LABELS = {
     WaqMessage.KIND_TEMPLATE: "Бот → клиенту, шаблон",
@@ -144,14 +149,16 @@ def queue(lead_id, retry=True):
     """Queue a sync of the lead's comment (retry=False: the task does not retry
     by itself). Never raises."""
     if not lead_id:
-        return
+        return False
     try:
         _publish(lead_id, retry)
+        return True
     except Exception as exc:
         try:
             logger.error("waq: transcript sync not queued for lead %s: %s", lead_id, alerts.error_brief(exc))
         except Exception:
             pass
+        return False
 
 
 
@@ -206,8 +213,14 @@ def _http_status(exc):
         return None
 
 
-def _save(event, lead, comment_id, digest, last_message_id):
-    data = {"deal_id": lead.deal_id, "comment_id": comment_id, "sha": digest, "last_message_id": last_message_id}
+def _save(event, lead, comment_id, digest, last_message_id, b24_user_id=None):
+    data = {
+        "deal_id": lead.deal_id,
+        "comment_id": comment_id,
+        "sha": digest,
+        "last_message_id": last_message_id,
+        "b24_user_id": b24_user_id,
+    }
     if event is None:
         WaqEvent.objects.create(lead=lead, kind=WaqEvent.KIND_TRANSCRIPT, data=data)
     else:
@@ -219,7 +232,7 @@ class UnexpectedAnswer(Exception):
     """Bitrix answered 200 with something that is not a list of comments."""
 
 
-def _find_ours(call_method, appinstance, lead):
+def _find_ours(call_method, appinstance, lead, b24_user_id):
     """Id of our comment already in the deal (a lost answer, a failed save), or
     None. Raises if Bitrix does not give a proper answer: then nothing may be
     added."""
@@ -235,6 +248,7 @@ def _find_ours(call_method, appinstance, lead):
                 "start": start,
             },
             timeout=BITRIX_TIMEOUT_SECONDS,
+            b24_user_id=b24_user_id,
         )
         items = answer.get("result") if isinstance(answer, dict) else None
         if not isinstance(items, list):
@@ -248,7 +262,10 @@ def _find_ours(call_method, appinstance, lead):
         if not isinstance(next_start, int) or next_start <= start:
             return None
         start = next_start
-    raise UnexpectedAnswer("our comment not found within the pages searched")
+    # Ours is added with the template, among the deal's first comments: not on
+    # the first pages = not there.
+    logger.warning("waq: transcript search stopped after %s pages of deal %s", MAX_LIST_PAGES, lead.deal_id)
+    return None
 
 
 # --------------------------------------------------------------------- pausing
@@ -277,8 +294,13 @@ def _pause_if_sick(exc):
         pass
 
 
-def _mark_add_attempt(event, lead, now):
-    data = {"deal_id": lead.deal_id, "comment_id": None, "add_attempted_at": now.isoformat()}
+def _mark_add_attempt(event, lead, now, b24_user_id):
+    data = {
+        "deal_id": lead.deal_id,
+        "comment_id": None,
+        "add_attempted_at": now.isoformat(),
+        "b24_user_id": b24_user_id,
+    }
     if event is None:
         return WaqEvent.objects.create(lead=lead, kind=WaqEvent.KIND_TRANSCRIPT, data=data)
     event.data = data
@@ -294,6 +316,26 @@ def _recent_add_attempt(data, now):
     except ValueError:
         return False
     return now - attempted < timedelta(seconds=ADD_SETTLE_SECONDS)
+
+
+def _rest_user_id(appinstance, stored):
+    """The Bitrix user (pk) every call of this deal goes as: the stored author
+    if still known, else the first active admin with a token. None: crest's own
+    choice (no such user found)."""
+    try:
+        from separator.bitrix.models import User
+
+        if stored and User.objects.filter(id=stored).exists():
+            return stored
+        user = (
+            appinstance.portal.users.filter(admin=True, active=True, credentials__app_instance=appinstance)
+            .order_by("id")
+            .first()
+        )
+        return user.id if user is not None else None
+    except Exception as exc:
+        logger.warning("waq: transcript Bitrix user not resolved: %s", type(exc).__name__)
+        return None
 
 
 def sync(lead_id):
@@ -319,7 +361,7 @@ def _sync(lead_id, may_adopt):
         comment_id = data.get("comment_id")
         if comment_id and data.get("sha") == digest:
             if data.get("last_message_id") != last_message_id:
-                _save(event, lead, comment_id, digest, last_message_id)
+                _save(event, lead, comment_id, digest, last_message_id, data.get("b24_user_id"))
             return UNCHANGED
 
         if _paused():
@@ -341,6 +383,7 @@ def _sync(lead_id, may_adopt):
         if appinstance is None:
             _record_failure(lead, "setup", "no Bitrix app instance for the sender line")
             return FAILED
+        uid = _rest_user_id(appinstance, data.get("b24_user_id"))
 
         if comment_id:
             try:
@@ -354,6 +397,7 @@ def _sync(lead_id, may_adopt):
                         "fields": {"COMMENT": text},
                     },
                     timeout=BITRIX_TIMEOUT_SECONDS,
+                    b24_user_id=uid,
                 )
             except Exception as exc:
                 if _http_status(exc) != 400:
@@ -373,12 +417,12 @@ def _sync(lead_id, may_adopt):
                 if new_id is None:
                     _record_failure(lead, "update", "Bitrix gave no comment id")
                     return RETRY
-                _save(event, lead, new_id, digest, last_message_id)
+                _save(event, lead, new_id, digest, last_message_id, uid)
                 return UPDATED
 
         if may_adopt:
             try:
-                found = _find_ours(call_method, appinstance, lead)
+                found = _find_ours(call_method, appinstance, lead, uid)
             except Exception as exc:
                 if not isinstance(exc, UnexpectedAnswer):
                     _pause_if_sick(exc)
@@ -387,20 +431,21 @@ def _sync(lead_id, may_adopt):
             if found:
                 # Ours is already there: adopt it and write the current text over
                 # it (once: an adopted comment that is gone gets a new one).
-                _save(event, lead, found, "", 0)
+                _save(event, lead, found, "", 0, uid)
                 return _sync(lead_id, may_adopt=False)
 
         if may_adopt and _recent_add_attempt(data, now):
             # The last add got no answer and may still land: wait, then adopt it.
             logger.info("waq: transcript of deal %s waits for an unanswered add", lead.deal_id)
             return RETRY
-        event = _mark_add_attempt(event, lead, now)
+        event = _mark_add_attempt(event, lead, now, uid)
         try:
             answer = call_method(
                 appinstance,
                 "crm.timeline.comment.add",
                 {"fields": {"ENTITY_ID": lead.deal_id, "ENTITY_TYPE": "deal", "COMMENT": text}},
                 timeout=BITRIX_TIMEOUT_SECONDS,
+                b24_user_id=uid,
             )
         except Exception as exc:
             _pause_if_sick(exc)
@@ -410,7 +455,7 @@ def _sync(lead_id, may_adopt):
         if new_id is None:
             _record_failure(lead, "add", "Bitrix gave no comment id")
             return RETRY
-        _save(event, lead, new_id, digest, last_message_id)
+        _save(event, lead, new_id, digest, last_message_id, uid)
         return ADDED
     except Exception as exc:
         if lead is not None:
@@ -442,4 +487,5 @@ def stale_lead_ids(now):
     for event in WaqEvent.objects.filter(kind=WaqEvent.KIND_TRANSCRIPT, lead_id__in=list(latest)).order_by("id"):
         data = event.data if isinstance(event.data, dict) else {}
         synced[event.lead_id] = data.get("last_message_id")
-    return sorted(lead_id for lead_id, last in latest.items() if synced.get(lead_id) != last)
+    # Newest first: a few deals that keep failing never hold back the fresh ones.
+    return sorted((lead_id for lead_id, last in latest.items() if synced.get(lead_id) != last), reverse=True)
