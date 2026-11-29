@@ -475,11 +475,11 @@ def test_the_rest_user_is_the_stored_author_else_the_first_admin(cfg):
     tokenless = User.objects.create(bitrix=portal, user_id=4, admin=True)
     for user in (plain, first, second):
         Credential.objects.create(app_instance=app_instance, user=user, access_token="test", refresh_token="test")
-    del tokenless
 
     assert transcript._rest_user_id(app_instance, None) == first.id
     assert transcript._rest_user_id(app_instance, second.id) == second.id
     assert transcript._rest_user_id(app_instance, 999999) == first.id
+    assert transcript._rest_user_id(app_instance, tokenless.id) == first.id  # no token any more
     assert transcript._rest_user_id(SimpleNamespace(id="no-portal"), None) is None
 
 

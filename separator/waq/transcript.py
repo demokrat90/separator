@@ -325,7 +325,7 @@ def _rest_user_id(appinstance, stored):
     try:
         from separator.bitrix.models import User
 
-        if stored and User.objects.filter(id=stored).exists():
+        if stored and User.objects.filter(id=stored, credentials__app_instance=appinstance).exists():
             return stored
         user = (
             appinstance.portal.users.filter(admin=True, active=True, credentials__app_instance=appinstance)
