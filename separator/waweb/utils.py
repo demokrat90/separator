@@ -1,3 +1,4 @@
+import logging
 import requests
 import base64
 import mimetypes
@@ -7,6 +8,7 @@ import magic
 from django.conf import settings
 
 redis_client = redis.StrictRedis.from_url(settings.REDIS_URL)
+logger = logging.getLogger("django")
 
 def download_file(attachment):
     data_url = attachment.get("data_url") or attachment.get("link")
@@ -14,7 +16,7 @@ def download_file(attachment):
     try:
         response = requests.get(data_url, stream=True)
         if response.status_code != 200:
-            raise Exception(f"Failed to download file: {response.status_code} {response.text}")
+            raise Exception(f"Failed to download file: HTTP {response.status_code}")
         
         file_content = response.content
         mime = magic.Magic(mime=True)
@@ -31,7 +33,7 @@ def download_file(attachment):
                 "filename": filename
         }
     except Exception as e:
-        print(f"Error processing file: {str(e)}")
+        logger.warning("waweb: file not downloaded (%s)", type(e).__name__)
         return None
 
 

@@ -5,7 +5,7 @@ from django.core.exceptions import ValidationError
 from django.utils.translation import gettext_lazy as _
 from django import forms
 import requests
-from .models import Session, Server
+from .models import AllowedPhone, HistoryComment, Session, Server
 import separator.bitrix.utils as bitrix_utils
 
 
@@ -22,10 +22,14 @@ class SessionAdminForm(forms.ModelForm):
 class SessionAdmin(admin.ModelAdmin):
     form = SessionAdminForm
     autocomplete_fields = ['owner', 'server', 'line']
-    list_display = ('session', 'server', 'phone', 'date_end', 'status', 'owner')
+    list_display = ('session', 'server', 'phone', 'date_end', 'status', 'filter_mode', 'owner')
     search_fields = ("session", 'phone', "owner__email", "line__name")
-    list_filter = ("status", "server")
-    readonly_fields = ('session',)
+    list_filter = ("status", "server", "filter_mode")
+    readonly_fields = ('session', 'allowed_refreshed_at', 'status_changed_at', 'allowed_count')
+
+    @admin.display(description="Allowed numbers")
+    def allowed_count(self, obj):
+        return obj.allowed_phones.count() if obj.pk else 0
     list_per_page = 30
 
     def save_model(self, request, obj, form, change):
@@ -97,3 +101,29 @@ class ServerAdmin(admin.ModelAdmin):
         super().save_model(request, obj, form, change)
         if hasattr(form, 'evolution_data'):
             messages.success(request, f"Server connected successfully. Data: {form.evolution_data}")
+
+
+@admin.register(AllowedPhone)
+class AllowedPhoneAdmin(admin.ModelAdmin):
+    """Read-only: the list is rebuilt from Bitrix every 5 minutes."""
+
+    list_display = ("phone", "deal_id", "contact_id", "session", "refreshed_at")
+    list_filter = ("session",)
+    search_fields = ("phone", "deal_id")
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(HistoryComment)
+class HistoryCommentAdmin(admin.ModelAdmin):
+    list_display = ("deal_id", "comment_id", "session", "updated_at")
+    list_filter = ("session",)
+    search_fields = ("deal_id",)
+    readonly_fields = [field.name for field in HistoryComment._meta.fields]
+
+    def has_add_permission(self, request):
+        return False

@@ -397,7 +397,17 @@ CELERY_BEAT_SCHEDULE = {
         "schedule": 300.0,
         "options": {"queue": "waq", "expires": 280},
     },
+    "waweb-run-schedule": {
+        "task": "separator.waweb.tasks.run_schedule",
+        # Allowed customer numbers from Bitrix (chat filter), the history
+        # comments, the "unlinked from CRM" alert.
+        "schedule": 300.0,
+        "options": {"queue": "waweb", "expires": 280},
+    },
 }
+# separator.waweb: create a lead in the vendor's Bitrix (estvita's funnel) when
+# a non-integrator links a number. Off in this fork.
+WAWEB_VENDOR_LEAD = env.bool("WAWEB_VENDOR_LEAD", default=False)
 # https://docs.celeryq.dev/en/stable/userguide/configuration.html#worker-send-task-events
 CELERY_WORKER_SEND_TASK_EVENTS = True
 # https://docs.celeryq.dev/en/stable/userguide/configuration.html#std-setting-task_send_sent_event

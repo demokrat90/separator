@@ -1,3 +1,4 @@
+import logging
 import re
 import uuid
 import redis
@@ -15,6 +16,75 @@ import separator.bitrix.utils as bitrix_utils
 import separator.bitrix.tasks as bitrix_tasks
 
 redis_client = redis.StrictRedis.from_url(settings.REDIS_URL)
+logger = logging.getLogger("django")
+
+# The Telegram alert when the linked phone drops off (no customer data in it).
+DISCONNECT_ALERT = "WhatsApp Артёма отвязался от CRM, нужен новый QR"
+# States after which the device has to be linked again (Evolution 2.3.8 sends
+# "close" only when it does not reconnect by itself, "refused" when the QR
+# limit is reached); "connecting" is a normal reconnect.
+UNLINKED_STATES = ("close", "refused")
+# Not "open" for this long: alerted by run_schedule even without close/refused.
+STALE_SECONDS = 15 * 60
+
+
+class WawebEventError(Exception):
+    """event_processor failed. The message never carries the event (customer
+    text, numbers): only the event name and the exception type."""
+
+
+def _alert_disconnect(session):
+    """Telegram alert through the waq bot (WAQ_TG_TOKEN): the session's chat,
+    else the waq alert chat. Never raises; True if Telegram accepted it."""
+    try:
+        from separator.waq import alerts
+
+        chat_id = (session.alert_chat_id or "").strip()
+        if chat_id:
+            return alerts.send_to_chat(DISCONNECT_ALERT, chat_id)
+        return alerts.send_alert(DISCONNECT_ALERT)
+    except Exception as exc:
+        logger.warning("waweb: disconnect alert failed (%s)", type(exc).__name__)
+        return False
+
+
+def _note_state(session, state, now=None):
+    """Keep the state and its time; alert once per drop-off of a linked phone."""
+    now = now or timezone.now()
+    previous = session.status
+    fields = []
+    if previous != state:
+        session.status = state
+        session.status_changed_at = now
+        fields += ["status", "status_changed_at"]
+    if state == "open":
+        if session.disconnect_alerted:
+            session.disconnect_alerted = False
+            fields.append("disconnect_alerted")
+    elif state in UNLINKED_STATES and session.phone and not session.disconnect_alerted:
+        if _alert_disconnect(session):
+            session.disconnect_alerted = True
+            fields.append("disconnect_alerted")
+    if fields:
+        session.save(update_fields=fields)
+
+
+def check_stale_connections(now=None):
+    """Alert for linked sessions that have not been open for STALE_SECONDS
+    (stuck in "connecting", or a close the webhook missed)."""
+    now = now or timezone.now()
+    stale = Session.objects.filter(
+        phone__isnull=False,
+        disconnect_alerted=False,
+        status_changed_at__lt=now - timedelta(seconds=STALE_SECONDS),
+    ).exclude(status="open").exclude(phone="")
+    alerted = 0
+    for session in stale:
+        if _alert_disconnect(session):
+            session.disconnect_alerted = True
+            session.save(update_fields=["disconnect_alerted"])
+            alerted += 1
+    return alerted
 
 @shared_task(queue='waweb')
 def send_message(session_id, recipient, content, cont_type="string", caption=None):
@@ -82,8 +152,10 @@ def delete_sessions(days):
         url = f"{server.url}/instance/delete/{session.session}"
         requests.delete(url, headers=headers)
 
-@shared_task(queue='waweb')
+@shared_task(queue='waweb', ignore_result=True)
 def event_processor(event_data):
+    """One webhook event that passed the gate (separator.waweb.gate). Queued
+    with argsrepr="(redacted)"; nothing of the event is ever logged."""
     sessionid = event_data.get('instance')
     if not sessionid:
         raise Exception({'sessionId is required'})
@@ -110,9 +182,7 @@ def event_processor(event_data):
     
     if event == "connection.update":
         state = data.get('state')
-        if session.status != state:
-            session.status = state
-            session.save(update_fields=["status"])
+        _note_state(session, state)
 
         if state == "open":
             wuid = data.get("wuid")
@@ -130,8 +200,14 @@ def event_processor(event_data):
                 from separator.tariff.utils import get_trial
                 session.date_end = get_trial(session.owner, "waweb")
             
-            # create lead in b24
-            if session.phone != number and not session.owner.integrator:
+            # create lead in the vendor's b24 (estvita's own funnel; off unless
+            # WAWEB_VENDOR_LEAD is set)
+            if (
+                getattr(settings, "WAWEB_VENDOR_LEAD", False)
+                and session.phone != number
+                and session.owner is not None
+                and not session.owner.integrator
+            ):
                 from separator.bitrix.tasks import prepare_lead
                 prepare_lead.delay(session.owner.id, f'New WhatsApp Web: {number}')            
             
@@ -215,8 +291,7 @@ def event_processor(event_data):
                         participant = found_participant.get('id') # Берем JID (номер телефона)
                         
                 except Exception as e:
-                    print(f"Error resolving participant: {e}")
-                    pass
+                    logger.warning("waweb: group participant not resolved (%s)", type(e).__name__)
             
             participant = participant.split('@')[0] if participant else "Unknown"
             participant = f"{pushName} ({participant})" if pushName else participant
@@ -238,6 +313,8 @@ def event_processor(event_data):
 
         msg_type = data.get('messageType')
         fileName = None
+        file_body = None
+        text = None
 
         if msg_type == 'conversation':
             text = message.get('conversation')
@@ -290,20 +367,13 @@ def event_processor(event_data):
             text = f"{(title or '').strip()} \n {(content or '').strip()} \n {(footer or '').strip()}"
 
         elif msg_type in ["imageMessage", "documentMessage", "videoMessage", "audioMessage"]:
-            text = message.get(msg_type, {}).get("caption")
-            media_url = f"{server.url}/chat/getBase64FromMediaMessage/{sessionid}"
-            msg_payload = {"message": {"key": {"id": message_id}}}
-            response = requests.post(media_url, json=msg_payload, headers=headers)
-            if response.status_code == 201:
-                file_data = response.json()
-                file_body = file_data.get('base64')
-                fileName = file_data.get('fileName')
-                if file_body:
-                    from io import BytesIO
-                    import base64
-                    file_bytes = base64.b64decode(file_body)
-                    file_like = BytesIO(file_bytes)
-                    file_like.name = fileName
+            media = message.get(msg_type, {}) or {}
+            text = media.get("caption")
+            file_body, fileName = _media_from_event(message, media, message_id)
+            if not file_body:
+                file_body, fileName = _media_from_evolution(server, sessionid, headers, key_data, message)
+            if file_body:
+                file_data = {"fileName": fileName}
         
         try:
             
@@ -315,6 +385,9 @@ def event_processor(event_data):
                 if file_data:
                     import base64
                     file_content_bytes = base64.b64decode(file_body)
+
+                if not text and not file_data and not fromme:
+                    return "nothing to send"
 
                 if group_message and text:
                     text = f"{participant}: {text}"
@@ -382,4 +455,88 @@ def event_processor(event_data):
                     )
                     
         except Exception as e:
-            raise Exception(event_data)
+            logger.error("waweb: %s not delivered to Bitrix (%s)", event, type(e).__name__)
+            raise WawebEventError(f"{event}: {type(e).__name__}") from None
+
+
+def _media_from_event(message, media, message_id):
+    """(base64, file name) of the media Evolution put into the event (webhook
+    base64 on), else (None, None)."""
+    body = message.get("base64") if isinstance(message, dict) else None
+    if not isinstance(body, str) or not body:
+        return None, None
+    return body, _media_file_name(media, message_id)
+
+
+def _media_file_name(media, message_id):
+    import mimetypes
+
+    name = (media.get("fileName") or "").strip() if isinstance(media, dict) else ""
+    if name:
+        return name
+    mimetype = (media.get("mimetype") or "").split(";")[0].strip() if isinstance(media, dict) else ""
+    extension = mimetypes.guess_extension(mimetype) or ""
+    return f"{message_id}{extension}"
+
+
+def _media_from_evolution(server, sessionid, headers, key_data, message):
+    """Fallback: Evolution downloads the media. The whole message (key and
+    content) is sent, so Evolution needs no stored copy of it (it keeps none:
+    DATABASE_SAVE_DATA_NEW_MESSAGE=false). (base64, file name) or (None, None)."""
+    try:
+        clean = {k: v for k, v in (message or {}).items() if k != "base64"}
+        response = requests.post(
+            f"{server.url}/chat/getBase64FromMediaMessage/{sessionid}",
+            json={"message": {"key": key_data, "message": clean}},
+            headers=headers,
+            timeout=60,
+        )
+        if response.status_code not in (200, 201):
+            logger.warning("waweb: media download refused (HTTP %s)", response.status_code)
+            return None, None
+        answer = response.json()
+        return answer.get("base64") or None, answer.get("fileName")
+    except Exception as exc:
+        logger.warning("waweb: media download failed (%s)", type(exc).__name__)
+        return None, None
+
+
+@shared_task(queue='waweb', ignore_result=True)
+def store_history(session_pk, items):
+    """Allowed history messages from the gate (slim, see gate.history_item).
+    Queued with argsrepr="(redacted)"."""
+    from . import history
+
+    created = history.store(session_pk, items)
+    sync_history.apply_async(
+        args=[session_pk], countdown=history.PAUSE_SECONDS + 5, argsrepr="(redacted)", kwargsrepr="{}"
+    )
+    return created
+
+
+@shared_task(queue='waweb', ignore_result=True)
+def sync_history(session_pk):
+    """Write the history comments once the batches have stopped (each batch
+    queues one of these; run_schedule picks up whatever is left)."""
+    from . import history
+
+    return history.sync(session_pk)
+
+
+@shared_task(queue='waweb', ignore_result=True)
+def run_schedule():
+    """Every 5 minutes (beat): allowed numbers from Bitrix, pending history
+    comments, alerts for phones that dropped off without a webhook."""
+    from . import history, whitelist
+
+    for session in Session.objects.exclude(filter_mode=Session.FILTER_OFF).select_related("app_instance", "line"):
+        try:
+            whitelist.refresh(session)
+        except Exception as exc:
+            logger.error("waweb: refresh failed for session %s (%s)", session.pk, type(exc).__name__)
+        if session.filter_mode == Session.FILTER_ON:
+            history.sync(session.pk)
+    try:
+        check_stale_connections()
+    except Exception as exc:
+        logger.error("waweb: stale connection check failed (%s)", type(exc).__name__)
