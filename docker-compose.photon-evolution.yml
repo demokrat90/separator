@@ -1,5 +1,6 @@
-# Evolution API (WhatsApp Web through Baileys, QR link) for separator.waweb.
-# Override of docker-compose.photon.yml, always used together with it:
+# Evolution API (WhatsApp Web through Baileys, QR link) and the waweb worker for
+# separator.waweb. Override of docker-compose.photon.yml, always used together
+# with it:
 #   docker compose -f docker-compose.photon.yml -f docker-compose.photon-evolution.yml up -d
 #
 # Privacy (a broker's PERSONAL WhatsApp is linked here, every chat of the phone
@@ -26,6 +27,58 @@ volumes:
   evolution_instances: {}
 
 services:
+  # The waweb queue gets its own slot: the 5-minute Bitrix export and the
+  # history comments never hold the open-line traffic of worker-misc. Only the
+  # queue list of worker-misc is overridden here (environment maps are merged
+  # key by key), docker-compose.photon.yml stays as it is.
+  worker-misc:
+    environment:
+      CELERY_QUEUE: bitrix,default,bitbot,olx
+
+  # Spelled out (YAML anchors do not cross files): the same as worker-misc in
+  # docker-compose.photon.yml, except the queue, the name and the memory cap.
+  worker-waweb:
+    build:
+      context: .
+      dockerfile: ./Dockerfile
+      args:
+        DJANGO_SETTINGS_MODULE: config.settings.production
+        ASTERX_SERVER: "False"
+    image: separator_photon_django
+    container_name: separator-worker-waweb
+    restart: unless-stopped
+    command: /start-celeryworker
+    hostname: waweb
+    mem_limit: 300m
+    env_file:
+      - .env
+    volumes:
+      - .:/app
+    networks:
+      - separator
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      web:
+        condition: service_started
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-separator}
+      POSTGRES_USER: ${POSTGRES_USER:-separator}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-separator}
+      POSTGRES_HOST: db
+      POSTGRES_PORT: 5432
+      DATABASE_URL: postgres://${POSTGRES_USER:-separator}:${POSTGRES_PASSWORD:-separator}@db:5432/${POSTGRES_DB:-separator}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      DJANGO_SETTINGS_MODULE: config.settings.production
+      CELERY_QUEUE: waweb
+      CELERY_CONCURRENCY: "1"
+      CELERY_MAX_MEMORY_PER_CHILD: "250000"
+
   evolution:
     # v2.3.8 (tag 2.3.8, 23.11.2026): acknowledges the <status> stanzas WhatsApp
     # now sends - without it an instance stays "open" but stops receiving or gets
