@@ -72,11 +72,29 @@ def test_store_keeps_only_allowed_numbers_with_their_deal(session):
     assert rows["H3"].from_me
 
 
-def test_store_drops_everything_unless_the_filter_is_on(session):
-    session.filter_mode = Session.FILTER_DRY_RUN
+def test_store_drops_everything_when_the_filter_is_off(session):
+    session.filter_mode = Session.FILTER_OFF
     session.save()
     assert history.store(session.pk, [item()]) == 0
     assert not HistoryMessage.objects.exists()
+
+
+def test_dry_run_keeps_the_history_and_writes_it_once_on(session, bitrix):
+    session.filter_mode = Session.FILTER_DRY_RUN
+    session.save()
+    assert history.store(session.pk, [item(text="Before the switch"), item(msg_id="H2", phone=STRANGER)]) == 1
+    assert list(HistoryMessage.objects.values_list("message_id", flat=True)) == ["H1"]
+    # dry run: nothing goes to Bitrix
+    assert history.sync(session.pk, call_method=bitrix, now=quiet_now()) == {}
+    assert bitrix.calls == []
+    assert not HistoryComment.objects.exists()
+
+    session.filter_mode = Session.FILTER_ON
+    session.save()
+    assert history.sync(session.pk, call_method=bitrix, now=quiet_now()) == {history.ADDED: 1}
+    (deal, text), = bitrix.comments.values()
+    assert deal == 9001
+    assert text.endswith("Клиент\nBefore the switch")
 
 
 def test_render():

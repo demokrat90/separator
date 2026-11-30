@@ -209,12 +209,17 @@ def test_history_batch_is_filtered_and_slimmed(session, queued, fake_redis):
     assert gate.counters(session.session, day)["history:denied"] == 4
 
 
-def test_history_in_dry_run_only_counts(session, queued, fake_redis):
+def test_history_in_dry_run_keeps_only_the_allowed(session, queued, fake_redis):
+    # The history comes once, at the link: a dry run keeps the allowed part.
     session.filter_mode = Session.FILTER_DRY_RUN
     session.save()
     batch = [history_message(jid(ALLOWED), msg_id="H1"), history_message(jid(STRANGER), msg_id="H2")]
-    assert gate.handle(history_event(session, batch)) == gate.COUNTED
-    assert queued == []
+    assert gate.handle(history_event(session, batch)) == gate.QUEUED
+    call, = queued
+    assert call["task"] == "store_history"
+    assert call["options"]["argsrepr"] == "(redacted)"
+    assert [item["id"] for item in call["args"][1]] == ["H1"]
+    assert STRANGER not in repr(call)
     day = next(iter(fake_redis.data)).split(":")[3]
     assert gate.counters(session.session, day)["history:allowed"] == 1
     assert gate.counters(session.session, day)["history:denied"] == 1

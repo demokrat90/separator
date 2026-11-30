@@ -34,7 +34,7 @@ class Migration(migrations.Migration):
         migrations.AddField(
             model_name='session',
             name='filter_mode',
-            field=models.CharField(choices=[('off', 'off: every chat (old behaviour)'), ('dry_run', 'dry run: count only, nothing queued'), ('on', 'on: allowed chats only')], default='dry_run', max_length=10),
+            field=models.CharField(choices=[('off', 'off: every chat (old behaviour)'), ('dry_run', 'dry run: count live, keep allowed history, nothing to Bitrix'), ('on', 'on: allowed chats only')], default='dry_run', max_length=10),
         ),
         migrations.AddField(
             model_name='session',

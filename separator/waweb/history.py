@@ -7,7 +7,11 @@ newest deal of the number with an allowed responsible (AllowedPhone.deal_id
 when the chat's first history message is stored: later batches of the same
 chat go to the same deal even if a newer one appears).
 
-sync() then writes ONE comment per deal, after a pause (the batches keep coming
+The history is stored in filter mode "on" and "dry_run" (it comes only once, at
+the link). sync() writes the comments only for a session in "on": a session
+switched from dry_run to "on" gets them on the next run_schedule.
+
+sync() writes ONE comment per deal, after a pause (the batches keep coming
 for a while): header, Dubai time, who wrote (the broker / the customer), media
 as a mark ("[фото]", "[документ: имя]", "[голосовое]"). Cut to 50 000 chars,
 the newest messages kept.
@@ -61,12 +65,12 @@ SKIPPED = "skipped"
 
 def store(session_pk, items):
     """Save the allowed history messages of one batch. Returns how many were
-    new. A number that is no longer allowed (or a session no longer filtered
-    'on') is not stored."""
+    new. A number that is no longer allowed (or a session not filtered 'on' or
+    'dry_run') is not stored."""
     from .models import AllowedPhone, HistoryMessage, Session
 
     session = Session.objects.filter(pk=session_pk).first()
-    if session is None or session.filter_mode != Session.FILTER_ON:
+    if session is None or session.filter_mode not in (Session.FILTER_ON, Session.FILTER_DRY_RUN):
         return 0
     phones = {item.get("phone") for item in items if isinstance(item, dict)}
     allowed = set(AllowedPhone.objects.filter(session=session, phone__in=phones).values_list("phone", flat=True))
@@ -333,6 +337,7 @@ def sync(session_pk, call_method=None, now=None):
         now = now or timezone.now()
         session = Session.objects.filter(pk=session_pk).first()
         if session is None or session.filter_mode != Session.FILTER_ON:
+            # dry_run keeps the history but never writes to Bitrix.
             return counts
         if not _quiet(session_pk, now):
             return {WAITING: 1}

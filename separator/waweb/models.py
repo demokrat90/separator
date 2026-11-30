@@ -39,14 +39,16 @@ class Session(models.Model):
 
     # Chat filter (separator.waweb.gate): only chats with customers whose deal
     # belongs to one of allowed_responsible_ids reach Celery, the database and
-    # Bitrix. off = the old behaviour (every chat), dry_run = nothing is queued,
-    # only allowed/denied counters are kept, on = allowed chats only.
+    # Bitrix. off = the old behaviour (every chat), dry_run = no live message is
+    # queued, only allowed/denied counters are kept, but the allowed history of
+    # the link is stored (its deal comments wait for "on"), on = allowed chats
+    # only.
     FILTER_OFF = "off"
     FILTER_DRY_RUN = "dry_run"
     FILTER_ON = "on"
     FILTER_CHOICES = (
         (FILTER_OFF, "off: every chat (old behaviour)"),
-        (FILTER_DRY_RUN, "dry run: count only, nothing queued"),
+        (FILTER_DRY_RUN, "dry run: count live, keep allowed history, nothing to Bitrix"),
         (FILTER_ON, "on: allowed chats only"),
     )
     filter_mode = models.CharField(max_length=10, choices=FILTER_CHOICES, default=FILTER_DRY_RUN)

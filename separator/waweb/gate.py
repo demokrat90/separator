@@ -14,8 +14,12 @@ Rules:
   dropped while the filter is on or in dry run.
 - messages.set (the history WhatsApp sends on linking): filtered message by
   message; only allowed ones are queued, slimmed to what the deal comment needs.
-- Session.filter_mode: "on" queues allowed chats; "dry_run" queues nothing (only
-  the counters move); "off" is the old behaviour (everything but the history).
+  This happens in "on" AND in "dry_run": the history comes only once, when the
+  phone is linked, so it is kept from a dry run too (the deal comments are
+  written only once the session is "on", see history.sync).
+- Session.filter_mode: "on" queues allowed chats; "dry_run" queues no live
+  message (only the counters move) but keeps the allowed history; "off" is the
+  old behaviour (everything but the history).
 - Counters: Redis INCR per session, day, live/history and allowed/denied. No
   number and no text is ever logged or counted.
 - Nothing here calls Evolution or Bitrix: one indexed query per event.
@@ -39,6 +43,8 @@ EVENT_UPSERT = "messages.upsert"
 EVENT_SEND = "send.message"
 EVENT_HISTORY = "messages.set"
 LIVE_EVENTS = (EVENT_UPSERT, EVENT_SEND)
+# Filter modes that keep the allowed history (dry_run included: it comes once).
+HISTORY_MODES = ("on", "dry_run")
 
 COUNTER_TZ = ZoneInfo("Asia/Dubai")
 COUNTER_TTL_SECONDS = 40 * 24 * 3600
@@ -244,7 +250,7 @@ def history_item(raw, number):
 
 
 def _history(session, event_data):
-    from .models import AllowedPhone, Session
+    from .models import AllowedPhone
 
     data = event_data.get("data")
     raws = [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
@@ -266,7 +272,7 @@ def _history(session, event_data):
             denied += 1
     _count(session["session"], "history", True, len(items))
     _count(session["session"], "history", False, denied)
-    if session["filter_mode"] != Session.FILTER_ON or not items:
+    if session["filter_mode"] not in HISTORY_MODES or not items:
         return COUNTED
     _queue_history(session["id"], items)
     return QUEUED

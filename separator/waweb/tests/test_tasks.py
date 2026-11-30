@@ -9,7 +9,7 @@ from django.conf import settings as django_settings
 from django.utils import timezone
 
 from separator.waweb import tasks
-from separator.waweb.models import Server, Session
+from separator.waweb.models import HistoryComment, Server, Session
 
 from .conftest import ALLOWED, OWN, SECRET_TEXT, jid, upsert
 
@@ -235,6 +235,28 @@ def test_store_history_queues_a_redacted_sync(session, queued):
     assert call["task"] == "sync_history"
     assert call["options"]["argsrepr"] == "(redacted)"
     assert call["options"]["countdown"] > 120
+
+
+def test_run_schedule_writes_history_kept_in_dry_run_after_the_switch(session, monkeypatch):
+    from separator.waweb import history, whitelist
+
+    from .test_history import FakeBitrix, item
+
+    bitrix = FakeBitrix()
+    monkeypatch.setattr(whitelist, "refresh", lambda s: None)
+    real_sync = history.sync
+    monkeypatch.setattr(history, "sync", lambda pk: real_sync(pk, call_method=bitrix))
+    session.filter_mode = Session.FILTER_DRY_RUN
+    session.save()
+    tasks.store_history(session.pk, [item()])
+    history.mark_batch(session.pk, now=timezone.now() - timedelta(seconds=history.PAUSE_SECONDS + 5))
+    tasks.run_schedule()
+    assert bitrix.calls == []
+    session.filter_mode = Session.FILTER_ON
+    session.save()
+    tasks.run_schedule()
+    assert "crm.timeline.comment.add" in bitrix.calls
+    assert HistoryComment.objects.get(session=session).comment_id
 
 
 def test_run_schedule(session, server, monkeypatch):
