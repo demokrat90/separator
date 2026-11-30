@@ -727,7 +727,8 @@ def test_confirmed_non_open_alerts_once(session, state_api, alerts_sent, answer,
     assert tasks.check_connection_states() == 1
     session.refresh_from_db()
     assert session.status == status and session.disconnect_alerted
-    assert tasks.check_connection_states() == 0  # not "open" any more: not asked again
+    state_api["answers"].append(answer)
+    assert tasks.check_connection_states() == 0  # the same episode: no second alert
     assert alerts_sent == [("alert-chat", tasks.DISCONNECT_ALERT)]
 
 
@@ -754,3 +755,71 @@ def test_a_good_check_resets_the_failures(session, state_api, alerts_sent):
     tasks.check_connection_states()
     tasks.check_connection_states()
     assert alerts_sent == []
+
+
+
+# ------------------------------------------------- verification round
+
+
+def test_state_poll_ends_the_episode_without_a_webhook(session, state_api, alerts_sent):
+    state_api["answers"].append(FakeResponse(200, {"instance": {"state": "close"}}))
+    assert tasks.check_connection_states() == 1
+    session.refresh_from_db()
+    assert session.status == "close" and session.disconnect_alerted
+    # back to open, seen by the poll only (no "open" webhook)
+    state_api["answers"].append(FakeResponse(200, {"instance": {"state": "open"}}))
+    assert tasks.check_connection_states() == 0
+    session.refresh_from_db()
+    assert session.status == "open" and not session.disconnect_alerted
+    # dropped again: a second alert
+    state_api["answers"].append(FakeResponse(200, {"instance": {"state": "close"}}))
+    assert tasks.check_connection_states() == 1
+    assert len(alerts_sent) == 2
+
+
+def test_state_poll_open_resets_the_failure_count(session, state_api, alerts_sent):
+    import requests
+
+    Session.objects.filter(pk=session.pk).update(status="connecting")
+    state_api["answers"].extend([requests.ConnectionError("down"), requests.ConnectionError("down")])
+    tasks.check_connection_states()
+    tasks.check_connection_states()
+    tasks.check_connection_states()  # open
+    session.refresh_from_db()
+    assert session.status == "open"
+    state_api["answers"].extend([requests.ConnectionError("down"), requests.ConnectionError("down")])
+    tasks.check_connection_states()
+    tasks.check_connection_states()
+    assert alerts_sent == []
+
+
+@pytest.mark.parametrize("size, padding", [(1000, "=="), (999, ""), (998, "=")])
+def test_b64_size_counts_the_padding_out(size, padding):
+    encoded = base64.b64encode(b"x" * size).decode()
+    assert encoded.endswith(padding) and (padding or not encoded.endswith("="))
+    assert tasks.b64_size(encoded) == size
+
+
+@pytest.mark.parametrize("size, kept", [(1000, True), (1001, False)])
+def test_file_exactly_at_the_limit_passes(session, evolution, to_bitrix, queued, settings, size, kept):
+    settings.WAWEB_MAX_MEDIA_BYTES = 1000
+    content = b"x" * size
+    # downloaded through Evolution (no fileLength announced)
+    evolution["answers"]["getBase64FromMediaMessage"] = FakeResponse(
+        201, {"base64": base64.b64encode(content).decode(), "fileName": "a.bin"}
+    )
+    tasks.event_processor(passed(media_event(session, "documentMessage", {"mimetype": "application/pdf"}), queued))
+    # inline in the event
+    tasks.event_processor(
+        passed(
+            media_event(
+                session, "documentMessage", {"mimetype": "application/pdf"}, inline=base64.b64encode(content).decode()
+            ),
+            queued,
+        )
+    )
+    if kept:
+        assert [stored for stored, _name in to_bitrix["files"]] == [content, content]
+    else:
+        assert to_bitrix["files"] == []
+        assert all("не загружено, смотрите в WhatsApp" in call[0][2] for call in to_bitrix["sent"])

@@ -102,19 +102,38 @@ def _ask_state(session):
 
 
 def check_connection_states(now=None):
-    """Sessions the database thinks are "open" are asked directly: a lost
-    close event otherwise leaves them green without delivery. A confirmed
-    non-open state, or STATE_CHECK_FAILURES failed checks in a row, raises the
-    disconnect alert (once per episode). Returns the number of alerts."""
+    """Every linked session is asked directly, whatever its stored state: a
+    lost webhook otherwise leaves it green without delivery (or red after it
+    came back). "open" sets the status to open and ends the episode (the
+    alert flag and the failure count are reset, as the "open" webhook does).
+    A confirmed non-open state, or STATE_CHECK_FAILURES failed checks in a
+    row, raises the disconnect alert once per episode. Returns the number of
+    alerts."""
     from django.core.cache import cache
 
     now = now or timezone.now()
     alerted = 0
-    for session in Session.objects.filter(status="open", server__isnull=False).exclude(phone__isnull=True).exclude(phone="").select_related("server"):
+    linked = (
+        Session.objects.filter(server__isnull=False)
+        .exclude(phone__isnull=True)
+        .exclude(phone="")
+        .select_related("server")
+    )
+    for session in linked:
         key = STATE_FAILURES_KEY.format(pk=session.pk)
         state = _ask_state(session)
         if state == "open":
             cache.delete(key)
+            fields = []
+            if session.status != "open":
+                session.status = "open"
+                session.status_changed_at = now
+                fields += ["status", "status_changed_at"]
+            if session.disconnect_alerted:
+                session.disconnect_alerted = False
+                fields.append("disconnect_alerted")
+            if fields:
+                session.save(update_fields=fields)
             continue
         if state is None:
             failures = (cache.get(key) or 0) + 1
@@ -123,9 +142,11 @@ def check_connection_states(now=None):
                 continue
         else:
             cache.delete(key)
-            session.status = "close" if state == "gone" else state
-            session.status_changed_at = now
-            session.save(update_fields=["status", "status_changed_at"])
+            state = "close" if state == "gone" else state
+            if session.status != state:
+                session.status = state
+                session.status_changed_at = now
+                session.save(update_fields=["status", "status_changed_at"])
         if not session.disconnect_alerted and _alert_disconnect(session):
             session.disconnect_alerted = True
             session.save(update_fields=["disconnect_alerted"])
@@ -395,6 +416,11 @@ def event_processor(event_data):
                 if file_body:
                     import base64
                     file_content_bytes = base64.b64decode(file_body)
+                    if len(file_content_bytes) > _max_media_bytes():
+                        # the actual size decides, whatever was announced
+                        note = _too_large_note(len(file_content_bytes))
+                        file_content_bytes = None
+                        text = f"{text}\n{note}" if text else note
 
                 if not text and not file_content_bytes and not fromme:
                     return "nothing to send"
@@ -490,6 +516,13 @@ def _sleep(seconds):
     time.sleep(seconds)
 
 
+def b64_size(text):
+    """Bytes a base64 string decodes to (the "=" padding counted out)."""
+    text = text.strip()
+    padding = len(text) - len(text.rstrip("="))
+    return len(text) * 3 // 4 - min(padding, 2)
+
+
 def _max_media_bytes():
     return int(getattr(settings, "WAWEB_MAX_MEDIA_BYTES", 25 * 1024 * 1024))
 
@@ -574,8 +607,8 @@ def _fetch_media(server, sessionid, headers, key_data, message, msg_type, media,
         return None, None, _too_large_note(size)
     inline = message.get("base64") if isinstance(message, dict) else None
     if isinstance(inline, str) and inline:
-        if len(inline) * 3 // 4 > limit:
-            return None, None, _too_large_note(len(inline) * 3 // 4)
+        if b64_size(inline) > limit:
+            return None, None, _too_large_note(b64_size(inline))
         return inline, _media_file_name(media, message_id), None
     for attempt in range(MEDIA_ATTEMPTS):
         try:
@@ -631,8 +664,8 @@ def _download_media(server, sessionid, headers, key_data, message, limit):
         body = answer.get("base64") if isinstance(answer, dict) else None
         if not isinstance(body, str) or not body:
             return None, None
-        if len(body) * 3 // 4 > limit:
-            raise _TooLarge(len(body) * 3 // 4)
+        if b64_size(body) > limit:
+            raise _TooLarge(b64_size(body))
         name = answer.get("fileName")
         return body, name if isinstance(name, str) else None
     except _TooLarge:
