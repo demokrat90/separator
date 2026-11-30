@@ -1,5 +1,9 @@
+import json
 import logging
+import math
+import os
 import re
+import time
 import uuid
 import redis
 import requests
@@ -70,6 +74,65 @@ def _note_state(session, state, now=None):
         session.save(update_fields=fields)
 
 
+STATE_CHECK_TIMEOUT = 5
+STATE_CHECK_FAILURES = 3
+STATE_FAILURES_KEY = "waweb:state-check-failures:{pk}"
+
+
+def _ask_state(session):
+    """The instance state Evolution reports (GET /instance/connectionState/
+    {instance}, answer {"instance": {"instanceName", "state"}} in 2.3.8), "gone"
+    for a 404, or None if the check itself failed."""
+    server = session.server
+    try:
+        response = requests.get(
+            f"{server.url.rstrip('/')}/instance/connectionState/{session.session}",
+            headers={"apikey": session.apikey or server.api_key},
+            timeout=STATE_CHECK_TIMEOUT,
+        )
+        if response.status_code == 404:
+            return "gone"
+        if response.status_code != 200:
+            return None
+        state = ((response.json() or {}).get("instance") or {}).get("state")
+        return state if isinstance(state, str) and state else None
+    except Exception as exc:
+        logger.warning("waweb: connection state not read (%s)", type(exc).__name__)
+        return None
+
+
+def check_connection_states(now=None):
+    """Sessions the database thinks are "open" are asked directly: a lost
+    close event otherwise leaves them green without delivery. A confirmed
+    non-open state, or STATE_CHECK_FAILURES failed checks in a row, raises the
+    disconnect alert (once per episode). Returns the number of alerts."""
+    from django.core.cache import cache
+
+    now = now or timezone.now()
+    alerted = 0
+    for session in Session.objects.filter(status="open", server__isnull=False).exclude(phone__isnull=True).exclude(phone="").select_related("server"):
+        key = STATE_FAILURES_KEY.format(pk=session.pk)
+        state = _ask_state(session)
+        if state == "open":
+            cache.delete(key)
+            continue
+        if state is None:
+            failures = (cache.get(key) or 0) + 1
+            cache.set(key, failures, 24 * 3600)
+            if failures < STATE_CHECK_FAILURES:
+                continue
+        else:
+            cache.delete(key)
+            session.status = "close" if state == "gone" else state
+            session.status_changed_at = now
+            session.save(update_fields=["status", "status_changed_at"])
+        if not session.disconnect_alerted and _alert_disconnect(session):
+            session.disconnect_alerted = True
+            session.save(update_fields=["disconnect_alerted"])
+            alerted += 1
+    return alerted
+
+
 def check_stale_connections(now=None):
     """Alert for linked sessions that have not been open for STALE_SECONDS
     (stuck in "connecting", or a close the webhook missed)."""
@@ -103,7 +166,7 @@ def send_message(session_id, recipient, content, cont_type="string", caption=Non
                 "linkPreview": True,
             }
             url = f"{server.url}/message/sendText/{session_id}"
-            resp = requests.post(url, json=payload, headers=headers)
+            resp = requests.post(url, json=payload, headers=headers, timeout=EVOLUTION_TIMEOUT)
         elif cont_type == "media":
             if "data" not in content:
                 content = utils.download_file(content)
@@ -120,7 +183,7 @@ def send_message(session_id, recipient, content, cont_type="string", caption=Non
                 "fileName": content.get("filename"),
                 "caption": caption or ""
             }
-            resp = requests.post(url, json=payload, headers=headers)
+            resp = requests.post(url, json=payload, headers=headers, timeout=(5, 120))
         else:
             raise Exception("Unknown cont_type")
 
@@ -151,7 +214,10 @@ def delete_sessions(days):
         server = session.server
         headers = {"apikey": server.api_key}
         url = f"{server.url}/instance/delete/{session.session}"
-        requests.delete(url, headers=headers)
+        try:
+            requests.delete(url, headers=headers, timeout=EVOLUTION_TIMEOUT)
+        except requests.RequestException as exc:
+            logger.warning("waweb: instance not deleted (%s)", type(exc).__name__)
 
 @shared_task(queue='waweb', ignore_result=True)
 def event_processor(event_data):
@@ -193,7 +259,10 @@ def event_processor(event_data):
                 if other_session.server:
                     headers = {"apikey": other_session.server.api_key}
                     url = f"{other_session.server.url.rstrip('/')}/instance/delete/{other_session.session}"
-                    requests.delete(url, headers=headers)
+                    try:
+                        requests.delete(url, headers=headers, timeout=EVOLUTION_TIMEOUT)
+                    except requests.RequestException as exc:
+                        logger.warning("waweb: other instance not deleted (%s)", type(exc).__name__)
 
             if not session.date_end and "separator.tariff" in settings.INSTALLED_APPS:
                 from separator.tariff.utils import get_trial
@@ -216,31 +285,20 @@ def event_processor(event_data):
     elif event in ["messages.upsert", "send.message"]:
         if session.date_end and timezone.now() > session.date_end:
             return "subscription has expired"
-        
-        message = data.get('message', {})
-        key_data = data.get('key', {})
+
+        # The gate queued a minimal object (gate.live_event): the checked
+        # number as data["_peer"], the key, and the message rebuilt from the
+        # fields read below (no quoted message of another chat).
+        message = data.get('message') or {}
+        key_data = data.get('key') or {}
         message_id = key_data.get('id')
 
         if redis_client.exists(f'waweb:{message_id}'):
             return "loop message"
 
         fromme = key_data.get('fromMe')
-        sender = event_data.get('sender')
-        if sender:
-            sender = sender.split('@')[0]
-        else:
-            raise Exception({'sender not found'})
-        if sender:
-            sender = sender.split('@')[0]
-        else:
-            raise Exception({'sender not found'})
-        
-        # The customer's number was checked by the gate and handed over as
-        # data["_peer"]; it is never worked out again here.
         peer = data.get("_peer")
-        if peer:
-            remote_user = f"{peer}@s.whatsapp.net"
-        else:
+        if not peer:
             return "no checked peer"
 
         # Checked again before anything is fetched, and once more right
@@ -249,68 +307,20 @@ def event_processor(event_data):
         if refused:
             return refused
 
+        remote_user = peer
         pushName = data.get("pushName")
-        if pushName:
+        if isinstance(pushName, str):
             pushName = re.sub(r'[^\w\s\-\']', '', pushName).strip()
+        else:
+            pushName = None
 
-        group_message = False
-        
-        # если g.us значит группа
-        if "g.us" in remote_user:
-            participantPn = key_data.get('participantPn')
-            participant = key_data.get('participant')
-            group_message = True
-            
-            # Пытаемся найти номер телефона участника
-            if participantPn and "@lid" not in participantPn:
-                participant = participantPn
-            
-            # Если у нас все еще LID, пробуем разрешить его через API
-            if participant and "@lid" in participant:
-                try:
-                    # Нормализуем искомый LID (убираем суффикс для сравнения)
-                    target_lid = participant.split('@')[0]
-                    
-                    participants_data = requests.get(f"{server.url}/group/participants/{sessionid}", 
-                                                params={"groupJid": remote_user}, headers=headers)
-                    participants_data.raise_for_status()
-                    participants_dict = participants_data.json()
-                    participants_list = participants_dict.get('participants', [])
-                    
-                    # Ищем участника, сравнивая LID без суффиксов
-                    found_participant = next((
-                        p for p in participants_list 
-                        if p.get('lid', '').split('@')[0] == target_lid
-                    ), None)
-                    
-                    if found_participant:
-                        participant = found_participant.get('id') # Берем JID (номер телефона)
-                        
-                except Exception as e:
-                    logger.warning("waweb: group participant not resolved (%s)", type(e).__name__)
-            
-            participant = participant.split('@')[0] if participant else "Unknown"
-            participant = f"{pushName} ({participant})" if pushName else participant
-            
-            params = {"groupJid": remote_user}
-            group_name = requests.get(f"{server.url}/group/findGroupInfos/{sessionid}", params=params, headers=headers)
-            if group_name.status_code == 200:
-                pushName = group_name.json().get("subject")
-        file_data = {}
-        remote_user = remote_user.split('@')[0]
-
-        profilepic_url = None
-        if not group_message:
-            profilepic = requests.post(f"{server.url}/chat/fetchProfilePictureUrl/{sessionid}", 
-                                    json={"number": remote_user}, headers=headers)
-            if profilepic.status_code == 200:
-                profilepic = profilepic.json()
-                profilepic_url = profilepic.get("profilePictureUrl")
+        profilepic_url = _profile_picture(server, sessionid, headers, remote_user)
 
         msg_type = data.get('messageType')
         fileName = None
         file_body = None
         text = None
+        media = {}
 
         if msg_type == 'conversation':
             text = message.get('conversation')
@@ -365,12 +375,12 @@ def event_processor(event_data):
         elif msg_type in ["imageMessage", "documentMessage", "videoMessage", "audioMessage"]:
             media = message.get(msg_type, {}) or {}
             text = media.get("caption")
-            file_body, fileName = _media_from_event(message, media, message_id)
-            if not file_body:
-                file_body, fileName = _media_from_evolution(server, sessionid, headers, key_data, message)
-            if file_body:
-                file_data = {"fileName": fileName}
-        
+            file_body, fileName, note = _fetch_media(
+                server, sessionid, headers, key_data, message, msg_type, media, message_id
+            )
+            if note:
+                text = f"{text}\n{note}" if text else note
+
         # The last check before the attachment is saved and the message goes
         # to Bitrix (the media download above may have taken a while).
         refused = _delivery_refused(session.pk, peer)
@@ -378,45 +388,39 @@ def event_processor(event_data):
             return refused
 
         try:
-            
             # отправка сообщения в битрикс
             if session.line:
                 line = session.line
-                # Prepare file if present
                 file_content_bytes = None
-                if file_data:
+                if file_body:
                     import base64
                     file_content_bytes = base64.b64decode(file_body)
 
-                if not text and not file_data and not fromme:
+                if not text and not file_content_bytes and not fromme:
                     return "nothing to send"
 
-                if group_message and text:
-                    text = f"{participant}: {text}"
                 attach = None
-                
+                if file_content_bytes:
+                    # A unique storage name per attachment (two customers'
+                    # "passport.pdf" never share a file); the original name
+                    # is only shown.
+                    file_url = bitrix_utils.save_temp_file(
+                        file_content_bytes, storage_name(fileName), session.app_instance
+                    )
+                    if file_url:
+                        attach = [{"url": file_url, "name": display_name(fileName)}]
+                    else:
+                        note = _failed_note(msg_type, media)
+                        text = f"{text}\n{note}" if text else note
+
                 if fromme:
-                    file_url = None
-                    if file_content_bytes:
-                         file_url = bitrix_utils.save_temp_file(
-                             file_content_bytes, fileName, session.app_instance
-                         )
-                    
                     source = data.get("source", "")
                     if source in (None, "unknown"):
                         source = ""
                     from_app = f"[B]{_('From WhatsApp')} {source}[/B][BR]"
-                    
-                    if file_url:
-                        file_name = fileName[-fileName[::-1].find('.')-5:]
+                    if attach:
                         text = f"{from_app} [BR] {text}" if text else from_app
-                        attach = [
-                            {
-                                "url": file_url,
-                                "name": file_name,
-                            }
-                        ]
-                    if text and not attach:
+                    elif text:
                         text = f"{from_app} {text}"
                     if text or attach:
                         bitrix_tasks.send_messages.delay(
@@ -428,22 +432,7 @@ def event_processor(event_data):
                             attachments=attach,
                             manager_id=0,
                         )
-
                 else:
-                    # Incoming message -> use temporary link for connector ingestion
-                    download_url = None
-                    if file_content_bytes:
-                         download_url = bitrix_utils.save_temp_file(
-                             file_content_bytes, fileName, session.app_instance
-                         )
-
-                    if download_url:
-                        attach = [
-                            {
-                                "url": download_url,
-                                "name": fileName
-                            }
-                        ]
                     bitrix_tasks.send_messages.delay(
                         session.app_instance.id,
                         remote_user,
@@ -455,7 +444,7 @@ def event_processor(event_data):
                         attachments=attach,
                         profilepic_url=profilepic_url,
                     )
-                    
+
         except Exception as e:
             logger.error("waweb: %s not delivered to Bitrix (%s)", event, type(e).__name__)
             raise WawebEventError(f"{event}: {type(e).__name__}") from None
@@ -482,46 +471,181 @@ def _delivery_refused(session_pk, peer):
     return None
 
 
-def _media_from_event(message, media, message_id):
-    """(base64, file name) of the media Evolution put into the event (webhook
-    base64 on), else (None, None)."""
-    body = message.get("base64") if isinstance(message, dict) else None
-    if not isinstance(body, str) or not body:
-        return None, None
-    return body, _media_file_name(media, message_id)
+# Every request to Evolution on the waweb path has a timeout.
+EVOLUTION_TIMEOUT = (5, 30)  # connect, read (seconds)
+PROFILE_PICTURE_TIMEOUT = 5
+MEDIA_TIMEOUT = (5, 60)
+MEDIA_ATTEMPTS = 3
+MEDIA_BACKOFF_SECONDS = (2, 5)
+MEDIA_CHUNK = 64 * 1024
+
+MEDIA_LABELS = {
+    "imageMessage": "фото",
+    "videoMessage": "видео",
+    "documentMessage": "документ",
+}
+
+
+def _sleep(seconds):
+    time.sleep(seconds)
+
+
+def _max_media_bytes():
+    return int(getattr(settings, "WAWEB_MAX_MEDIA_BYTES", 25 * 1024 * 1024))
+
+
+def _failed_note(msg_type, media):
+    if msg_type == "audioMessage":
+        label = "голосовое" if isinstance(media, dict) and media.get("ptt") else "аудио"
+    else:
+        label = MEDIA_LABELS.get(msg_type, "вложение")
+    verb = "не загрузился" if label == "документ" else "не загрузилось"
+    return f"[{label} {verb}]"
+
+
+def _too_large_note(size):
+    if size:
+        shown = f"{max(1, math.ceil(size / (1024 * 1024)))} МБ"
+    else:
+        shown = f"больше {_max_media_bytes() // (1024 * 1024)} МБ"
+    return f"[вложение {shown} — не загружено, смотрите в WhatsApp]"
+
+
+def file_length(media):
+    """fileLength of a media message: an int, a numeric string, or a
+    protobuf Long as {"low": .., "high": .., "unsigned": ..}. None if unknown."""
+    value = media.get("fileLength") if isinstance(media, dict) else None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.isdigit():
+        return int(value)
+    if isinstance(value, dict):
+        try:
+            return (int(value.get("high") or 0) << 32) + (int(value.get("low") or 0) & 0xFFFFFFFF)
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def storage_name(name):
+    """A unique file name for the temporary store: a uuid and the original
+    extension only (never a path, never shared by two attachments)."""
+    extension = os.path.splitext(os.path.basename(str(name or "")))[1]
+    if not re.fullmatch(r"\.[A-Za-z0-9]{1,10}", extension or ""):
+        extension = ""
+    return f"waweb-{uuid.uuid4().hex}{extension}"
+
+
+def display_name(name):
+    shown = os.path.basename(str(name or "").replace("\\", "/")).replace("\x00", "").strip()
+    return shown[:200] or "file"
+
+
+def _profile_picture(server, sessionid, headers, number):
+    """The avatar URL, or None: optional, a short timeout, never fatal."""
+    try:
+        response = requests.post(
+            f"{server.url}/chat/fetchProfilePictureUrl/{sessionid}",
+            json={"number": number},
+            headers=headers,
+            timeout=PROFILE_PICTURE_TIMEOUT,
+        )
+        if response.status_code == 200:
+            return (response.json() or {}).get("profilePictureUrl")
+    except Exception as exc:
+        logger.warning("waweb: profile picture skipped (%s)", type(exc).__name__)
+    return None
+
+
+class _TooLarge(Exception):
+    def __init__(self, size=None):
+        super().__init__("media too large")
+        self.size = size
+
+
+def _fetch_media(server, sessionid, headers, key_data, message, msg_type, media, message_id):
+    """(base64, file name, note). The note goes to Bitrix instead of a file
+    that is too large or could not be downloaded; the message is never lost."""
+    limit = _max_media_bytes()
+    size = file_length(media)
+    if size and size > limit:
+        return None, None, _too_large_note(size)
+    inline = message.get("base64") if isinstance(message, dict) else None
+    if isinstance(inline, str) and inline:
+        if len(inline) * 3 // 4 > limit:
+            return None, None, _too_large_note(len(inline) * 3 // 4)
+        return inline, _media_file_name(media, message_id), None
+    for attempt in range(MEDIA_ATTEMPTS):
+        try:
+            body, name = _download_media(server, sessionid, headers, key_data, message, limit)
+        except _TooLarge as too_large:
+            return None, None, _too_large_note(too_large.size)
+        if body:
+            return body, name or _media_file_name(media, message_id), None
+        if attempt < MEDIA_ATTEMPTS - 1:
+            _sleep(MEDIA_BACKOFF_SECONDS[min(attempt, len(MEDIA_BACKOFF_SECONDS) - 1)])
+    return None, None, _failed_note(msg_type, media)
 
 
 def _media_file_name(media, message_id):
     import mimetypes
 
-    name = (media.get("fileName") or "").strip() if isinstance(media, dict) else ""
-    if name:
-        return name
-    mimetype = (media.get("mimetype") or "").split(";")[0].strip() if isinstance(media, dict) else ""
-    extension = mimetypes.guess_extension(mimetype) or ""
+    name = media.get("fileName") if isinstance(media, dict) else None
+    if isinstance(name, str) and name.strip():
+        return name.strip()
+    mimetype = media.get("mimetype") if isinstance(media, dict) else None
+    mimetype = mimetype if isinstance(mimetype, str) else ""
+    extension = mimetypes.guess_extension(mimetype.split(";")[0].strip()) or ""
     return f"{message_id}{extension}"
 
 
-def _media_from_evolution(server, sessionid, headers, key_data, message):
-    """Fallback: Evolution downloads the media. The whole message (key and
-    content) is sent, so Evolution needs no stored copy of it (it keeps none:
-    DATABASE_SAVE_DATA_NEW_MESSAGE=false). (base64, file name) or (None, None)."""
+def _download_media(server, sessionid, headers, key_data, message, limit):
+    """Evolution downloads the media. The whole message (key and content) is
+    sent, so Evolution needs no stored copy of it (it keeps none:
+    DATABASE_SAVE_DATA_NEW_MESSAGE=false). The answer is read as a stream and
+    cut off past the size limit. (base64, file name) or (None, None); raises
+    _TooLarge."""
+    clean = {k: v for k, v in (message or {}).items() if k != "base64"}
+    cap = limit * 4 // 3 + 64 * 1024  # base64 of the limit plus the JSON around it
+    response = None
     try:
-        clean = {k: v for k, v in (message or {}).items() if k != "base64"}
         response = requests.post(
             f"{server.url}/chat/getBase64FromMediaMessage/{sessionid}",
             json={"message": {"key": key_data, "message": clean}},
             headers=headers,
-            timeout=60,
+            timeout=MEDIA_TIMEOUT,
+            stream=True,
         )
         if response.status_code not in (200, 201):
             logger.warning("waweb: media download refused (HTTP %s)", response.status_code)
             return None, None
-        answer = response.json()
-        return answer.get("base64") or None, answer.get("fileName")
+        chunks, read = [], 0
+        for chunk in response.iter_content(MEDIA_CHUNK):
+            read += len(chunk)
+            if read > cap:
+                raise _TooLarge()
+            chunks.append(chunk)
+        answer = json.loads(b"".join(chunks) or b"{}")
+        body = answer.get("base64") if isinstance(answer, dict) else None
+        if not isinstance(body, str) or not body:
+            return None, None
+        if len(body) * 3 // 4 > limit:
+            raise _TooLarge(len(body) * 3 // 4)
+        name = answer.get("fileName")
+        return body, name if isinstance(name, str) else None
+    except _TooLarge:
+        raise
     except Exception as exc:
         logger.warning("waweb: media download failed (%s)", type(exc).__name__)
         return None, None
+    finally:
+        if response is not None:
+            try:
+                response.close()
+            except Exception:
+                pass
 
 
 @shared_task(
@@ -573,6 +697,10 @@ def run_schedule():
             logger.error("waweb: stale list check failed for session %s (%s)", session.pk, type(exc).__name__)
         if session.filter_mode == Session.FILTER_ON:
             history.sync(session.pk)
+    try:
+        check_connection_states()
+    except Exception as exc:
+        logger.error("waweb: connection state check failed (%s)", type(exc).__name__)
     try:
         check_stale_connections()
     except Exception as exc:

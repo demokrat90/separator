@@ -116,14 +116,14 @@ class Session(models.Model):
             update_fields = list(update_fields)
         kwargs["update_fields"] = update_fields
         touched = {name.removesuffix("_id") for name in update_fields}
-        scope_fields = {name.removesuffix("_id") for name in self.ALLOWED_SCOPE_FIELDS}
+        watched = {name.removesuffix("_id") for name in self.ALLOWED_SCOPE_FIELDS} | {"filter_mode"}
         with transaction.atomic():
             old = None
-            if touched & scope_fields:
+            if touched & watched:
                 old = (
                     Session.objects.select_for_update()
                     .filter(pk=self.pk)
-                    .values(*self.ALLOWED_SCOPE_FIELDS)
+                    .values(*self.ALLOWED_SCOPE_FIELDS, "filter_mode")
                     .first()
                 )
             result = super().save(*args, **kwargs)
@@ -131,6 +131,13 @@ class Session(models.Model):
                 old_scope = self.scope_of(*(old[name] for name in self.ALLOWED_SCOPE_FIELDS))
                 if old_scope != self.allowed_scope():
                     self._scope_changed(old)
+                elif old["filter_mode"] != self.filter_mode and (
+                    old["filter_mode"] == self.FILTER_OFF or self.filter_mode == self.FILTER_ON
+                ):
+                    # Back from "off", or switched to "on": the list may be
+                    # hours old (no refresh runs in "off"). Nothing passes
+                    # until a refresh made after the switch succeeds.
+                    self._invalidate_list()
         return result
 
     def _scope_changed(self, old):
@@ -138,6 +145,17 @@ class Session(models.Model):
         the version moved on from the locked row's value. If the portal
         changed, the history kept for the old portal is deleted (it is never
         moved to another portal)."""
+        self._invalidate_list(queue=False)
+        old_portal = portal_id_of(old["app_instance_id"], old["line_id"])
+        if old_portal is not None and old_portal != portal_id_of(self.app_instance_id, self.line_id):
+            HistoryMessage.objects.filter(session=self).delete()
+            HistoryComment.objects.filter(session=self).delete()
+        self._queue_refresh()
+
+    def _invalidate_list(self, queue=True):
+        """Inside save()'s transaction, the row locked: the list is emptied,
+        the version moves on from the locked row's value, and a refresh is
+        queued after the commit."""
         from django.db.models import F
 
         AllowedPhone.objects.filter(session=self).delete()
@@ -147,11 +165,8 @@ class Session(models.Model):
         fresh = Session.objects.filter(pk=self.pk).values(*self.ALLOWED_STATE_FIELDS).first()
         for name, value in fresh.items():
             setattr(self, name, value)
-        old_portal = portal_id_of(old["app_instance_id"], old["line_id"])
-        if old_portal is not None and old_portal != portal_id_of(self.app_instance_id, self.line_id):
-            HistoryMessage.objects.filter(session=self).delete()
-            HistoryComment.objects.filter(session=self).delete()
-        self._queue_refresh()
+        if queue:
+            self._queue_refresh()
 
     def _queue_refresh(self):
         from django.db import transaction

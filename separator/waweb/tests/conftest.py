@@ -88,6 +88,16 @@ class FakeRedis:
 
 
 @pytest.fixture(autouse=True)
+def no_sleep(monkeypatch):
+    """The media download back-off never really sleeps in tests."""
+    from separator.waweb import tasks
+
+    slept = []
+    monkeypatch.setattr(tasks, "_sleep", slept.append)
+    return slept
+
+
+@pytest.fixture(autouse=True)
 def fake_redis(monkeypatch):
     from separator.waweb import tasks, utils
 

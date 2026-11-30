@@ -15,7 +15,11 @@ Rules:
   one-to-one chat gives the customer's number from remoteJid, or from
   remoteJidAlt only when remoteJid is a LID (a bare LID without a phone is
   dropped). The number checked here is handed to the worker as data["_peer"];
-  the worker never works it out again.
+  the worker never works it out again. What is queued is a NEW minimal object
+  (live_event): key fields, pushName, type, timestamp, source and the message
+  rebuilt from the fields the worker reads (media: download fields and the
+  caption only). contextInfo / quotedMessage never pass: "reply privately"
+  quotes a group message inside a one-to-one chat.
 - The allowed numbers are compared in memory (whitelist.allowed_map): a
   customer number never goes into an SQL query here. A list older than
   WAWEB_WHITELIST_MAX_AGE counts as empty.
@@ -132,13 +136,14 @@ def peer_number(key):
 
 
 def _count(session_uuid, scope, allowed, amount=1):
+    """allowed: True / False, or a verdict name ("lid_unresolved")."""
     if amount <= 0:
         return
     try:
         from . import utils
 
         day = datetime.now(COUNTER_TZ).strftime("%Y-%m-%d")
-        verdict = "allowed" if allowed else "denied"
+        verdict = allowed if isinstance(allowed, str) else ("allowed" if allowed else "denied")
         key = f"waweb:gate:{session_uuid}:{day}:{scope}:{verdict}"
         pipe = utils.redis_client.pipeline()
         pipe.incrby(key, amount)
@@ -153,11 +158,21 @@ def counters(session_uuid, day):
     from . import utils
 
     result = {}
-    for scope in ("live", "history"):
-        for verdict in ("allowed", "denied"):
-            value = utils.redis_client.get(f"waweb:gate:{session_uuid}:{day}:{scope}:{verdict}")
-            result[f"{scope}:{verdict}"] = int(value or 0)
+    for scope, verdict in COUNTER_NAMES:
+        value = utils.redis_client.get(f"waweb:gate:{session_uuid}:{day}:{scope}:{verdict}")
+        result[f"{scope}:{verdict}"] = int(value or 0)
     return result
+
+
+COUNTER_NAMES = (
+    ("live", "allowed"),
+    ("live", "denied"),
+    ("history", "allowed"),
+    ("history", "denied"),
+    # A history message of a LID chat without the phone (remoteJidAlt): it is
+    # dropped (counted in history:denied too); this shows how many.
+    ("history", "lid_unresolved"),
+)
 
 
 # ------------------------------------------------------------------ queueing
@@ -289,10 +304,13 @@ def _history(session, event_data, allowed):
     raws = data if isinstance(data, list) else []
     items = []
     denied = 0
+    lid_unresolved = 0
     for raw in raws:
         # One by one: a broken message is skipped, never the whole batch.
         try:
             number = peer_number(raw.get("key")) if isinstance(raw, dict) else None
+            if number is None and _bare_lid(raw.get("key") if isinstance(raw, dict) else None):
+                lid_unresolved += 1
             if number and number in allowed:
                 item = history_item(raw, number)
                 if item is not None:
@@ -303,6 +321,7 @@ def _history(session, event_data, allowed):
         denied += 1
     _count(session["session"], "history", True, len(items))
     _count(session["session"], "history", False, denied)
+    _count(session["session"], "history", "lid_unresolved", lid_unresolved)
     if session["filter_mode"] not in HISTORY_MODES or not items:
         return COUNTED
     _queue_history(session["id"], items)
@@ -312,15 +331,136 @@ def _history(session, event_data, allowed):
 # ---------------------------------------------------------------------- live
 
 
-def _strip_big_media(event_data):
-    """Drop an oversized inline base64 (the worker then downloads the media
-    through Evolution). The event dict is changed in place."""
-    data = event_data.get("data")
-    message = data.get("message") if isinstance(data, dict) else None
-    if isinstance(message, dict):
-        body = message.get("base64")
-        if isinstance(body, str) and len(body) > MAX_INLINE_BASE64:
-            message.pop("base64", None)
+def _bare_lid(key):
+    return (
+        isinstance(key, dict)
+        and isinstance(key.get("remoteJid"), str)
+        and key["remoteJid"].endswith("@lid")
+        and chat_kind(key) == CHAT_DIRECT
+    )
+
+
+# What of a live message goes to the queue. The event itself never does: its
+# contextInfo / quotedMessage may carry a message of another chat (WhatsApp's
+# "reply privately" quotes a group message in a one-to-one chat).
+KEY_FIELDS = ("id", "fromMe", "remoteJid", "remoteJidAlt", "addressingMode")
+MEDIA_TYPES = (
+    "imageMessage",
+    "videoMessage",
+    "audioMessage",
+    "documentMessage",
+    "stickerMessage",
+    "ptvMessage",
+)
+# Only what downloading the media and showing it needs.
+MEDIA_FIELDS = (
+    "url",
+    "directPath",
+    "mediaKey",
+    "mediaKeyTimestamp",
+    "mimetype",
+    "fileLength",
+    "fileName",
+    "title",
+    "caption",
+    "ptt",
+    "seconds",
+)
+STRUCTURED_FIELDS = ("mediaKey", "fileLength", "mediaKeyTimestamp")  # Long / bytes as {"0": .., ...}
+
+
+def _scalar(value):
+    return isinstance(value, (str, int, float, bool)) or value is None
+
+
+def _pick(body, fields):
+    if not isinstance(body, dict):
+        return {}
+    picked = {}
+    for name in fields:
+        if name not in body:
+            continue
+        value = body[name]
+        if _scalar(value):
+            picked[name] = value
+        elif name in STRUCTURED_FIELDS and isinstance(value, dict) and all(_scalar(v) for v in value.values()):
+            picked[name] = dict(value)
+    return picked
+
+
+def _inner_text(message):
+    """Text of a wrapped (ephemeral) message: conversation or extended text."""
+    if not isinstance(message, dict):
+        return None
+    if isinstance(message.get("conversation"), str):
+        return message["conversation"]
+    extended = message.get("extendedTextMessage")
+    if isinstance(extended, dict) and isinstance(extended.get("text"), str):
+        return extended["text"]
+    return None
+
+
+def clean_message(message, msg_type):
+    """The message content rebuilt from the fields event_processor reads for
+    this type. No contextInfo, quotedMessage or any nested message survives."""
+    if not isinstance(message, dict) or not isinstance(msg_type, str):
+        return {}
+    body = message.get(msg_type)
+    cleaned = {}
+    if msg_type == "conversation":
+        if isinstance(message.get("conversation"), str):
+            cleaned["conversation"] = message["conversation"]
+    elif msg_type == "extendedTextMessage":
+        cleaned[msg_type] = _pick(body, ("text",))
+    elif msg_type in MEDIA_TYPES:
+        cleaned[msg_type] = _pick(body, MEDIA_FIELDS)
+        inline = message.get("base64")
+        if isinstance(inline, str) and len(inline) <= MAX_INLINE_BASE64:
+            cleaned["base64"] = inline
+    elif msg_type in ("locationMessage", "liveLocationMessage"):
+        cleaned[msg_type] = _pick(body, ("degreesLatitude", "degreesLongitude", "name", "address"))
+    elif msg_type == "contactMessage":
+        cleaned[msg_type] = _pick(body, ("displayName", "vcard"))
+    elif msg_type == "reactionMessage":
+        cleaned[msg_type] = _pick(body, ("text",))
+    elif msg_type == "interactiveResponseMessage" and isinstance(body, dict):
+        cleaned[msg_type] = {
+            "body": _pick(body.get("body"), ("text",)),
+            "nativeFlowResponseMessage": _pick(body.get("nativeFlowResponseMessage"), ("name",)),
+        }
+    elif msg_type == "templateMessage" and isinstance(body, dict):
+        interactive = body.get("interactiveMessageTemplate") if isinstance(body.get("interactiveMessageTemplate"), dict) else {}
+        cleaned[msg_type] = {
+            "hydratedTemplate": _pick(
+                body.get("hydratedTemplate"), ("hydratedTitleText", "hydratedContentText", "hydratedFooterText")
+            ),
+            "interactiveMessageTemplate": {
+                "header": _pick(interactive.get("header"), ("title",)),
+                "body": _pick(interactive.get("body"), ("text",)),
+            },
+        }
+    elif msg_type == "ephemeralMessage" and isinstance(body, dict):
+        text = _inner_text(body.get("message"))
+        if text is not None:
+            cleaned[msg_type] = {"message": {"extendedTextMessage": {"text": text}}}
+    return cleaned
+
+
+def live_event(event_data, number):
+    """The minimal object queued for event_processor."""
+    data = event_data.get("data") if isinstance(event_data.get("data"), dict) else {}
+    key = data.get("key") if isinstance(data.get("key"), dict) else {}
+    msg_type = data.get("messageType") if isinstance(data.get("messageType"), str) else ""
+    slim = {
+        "_peer": number,
+        "key": {name: key[name] for name in KEY_FIELDS if name in key and _scalar(key[name])},
+        "messageType": msg_type,
+        "message": clean_message(data.get("message"), msg_type),
+    }
+    for name in ("pushName", "messageTimestamp", "source"):
+        if _scalar(data.get(name)):
+            slim[name] = data.get(name)
+    return {"event": event_data.get("event"), "instance": str(event_data.get("instance")), "data": slim}
 
 
 def _session_row(instance):
@@ -403,8 +543,5 @@ def handle(event_data):
         return COUNTED
     if not allowed:
         return DROPPED
-    data["_peer"] = number
-    event_data.pop("apikey", None)
-    _strip_big_media(event_data)
-    _queue_event(event_data)
+    _queue_event(live_event(event_data, number))
     return QUEUED

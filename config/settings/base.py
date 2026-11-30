@@ -410,7 +410,10 @@ CELERY_BEAT_SCHEDULE = {
 WAWEB_VENDOR_LEAD = env.bool("WAWEB_VENDOR_LEAD", default=False)
 # separator.waweb: how long the last list of allowed numbers stays valid while
 # Bitrix cannot be read (seconds); older = nobody passes.
-WAWEB_WHITELIST_MAX_AGE = env.int("WAWEB_WHITELIST_MAX_AGE", default=24 * 3600)
+WAWEB_WHITELIST_MAX_AGE = env.int("WAWEB_WHITELIST_MAX_AGE", default=2 * 3600)
+# separator.waweb: a WhatsApp attachment larger than this (bytes) is not
+# downloaded; Bitrix gets a note instead.
+WAWEB_MAX_MEDIA_BYTES = env.int("WAWEB_MAX_MEDIA_BYTES", default=25 * 1024 * 1024)
 # https://docs.celeryq.dev/en/stable/userguide/configuration.html#worker-send-task-events
 CELERY_WORKER_SEND_TASK_EVENTS = True
 # https://docs.celeryq.dev/en/stable/userguide/configuration.html#std-setting-task_send_sent_event

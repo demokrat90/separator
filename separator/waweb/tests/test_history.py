@@ -91,6 +91,13 @@ def test_dry_run_keeps_the_history_and_writes_it_once_on(session, bitrix):
 
     session.filter_mode = Session.FILTER_ON
     session.save()
+    # the switch to "on" invalidates the list: nothing is written ...
+    assert history.sync(session.pk, call_method=bitrix, now=quiet_now()) == {}
+    assert bitrix.calls == []
+    # ... until a refresh made after the switch
+    from separator.waweb import whitelist
+
+    whitelist.publish(session, {ALLOWED: (501, 9001), ALLOWED_2: (502, 9002)})
     assert history.sync(session.pk, call_method=bitrix, now=quiet_now()) == {history.ADDED: 1}
     (deal, text), = bitrix.comments.values()
     assert deal == 9001

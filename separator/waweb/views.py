@@ -198,7 +198,7 @@ def get_gr(request, session):
     gr_url = f"{server.url}/instance/connect/{session.session}"
     headers = {"apikey": server.api_key}
     try:
-        response = requests.get(gr_url, headers=headers)
+        response = requests.get(gr_url, headers=headers, timeout=15)
         if response.status_code == 404:
             return create_instance(session)
         

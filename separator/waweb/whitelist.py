@@ -61,7 +61,7 @@ def _brief(exc):
 
 
 def max_age_seconds():
-    return int(getattr(settings, "WAWEB_WHITELIST_MAX_AGE", 24 * 3600))
+    return int(getattr(settings, "WAWEB_WHITELIST_MAX_AGE", 2 * 3600))
 
 
 # --------------------------------------------------------------- the snapshot

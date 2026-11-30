@@ -128,6 +128,7 @@ def test_dry_run_queues_nothing_and_counts(session, queued, fake_redis, caplog):
         "live:denied": 2,
         "history:allowed": 0,
         "history:denied": 0,
+        "history:lid_unresolved": 0,
     }
     for key in fake_redis.data:
         assert ALLOWED not in key and STRANGER not in key
@@ -260,10 +261,12 @@ def test_unknown_instance_and_other_events_are_dropped(session, queued):
 def test_oversized_inline_media_is_not_carried_through_the_queue(session, queued, monkeypatch):
     monkeypatch.setattr(gate, "MAX_INLINE_BASE64", 10)
     event = upsert(session, jid(ALLOWED))
+    event["data"]["messageType"] = "imageMessage"
     event["data"]["message"] = {"imageMessage": {"mimetype": "image/jpeg"}, "base64": "A" * 11}
     assert gate.handle(event) == gate.QUEUED
     assert "base64" not in queued[0]["args"][0]["data"]["message"]
     small = upsert(session, jid(ALLOWED))
+    small["data"]["messageType"] = "imageMessage"
     small["data"]["message"] = {"imageMessage": {"mimetype": "image/jpeg"}, "base64": "A" * 10}
     gate.handle(small)
     assert queued[1]["args"][0]["data"]["message"]["base64"] == "A" * 10
@@ -415,3 +418,35 @@ def test_view_takes_json_only(session, queued, from_evolution):
     response = client.post("/api/waweb/", "not json", content_type="application/json")
     assert response.status_code == 400
     assert queued == []
+
+
+
+# ------------------------------------------------- final review (Astra)
+
+
+def test_lid_history_without_phone_is_counted(session, queued, fake_redis):
+    batch = [
+        history_message("123456789012345@lid", msg_id="L1"),
+        history_message("123456789012346@lid", msg_id="L2", addressingMode="lid"),
+        history_message("123456789012347@lid", msg_id="L3", remoteJidAlt=jid(ALLOWED)),  # resolved
+        history_message(jid(STRANGER), msg_id="S1"),
+    ]
+    gate.handle(history_event(session, batch))
+    day = next(iter(fake_redis.data)).split(":")[3]
+    values = gate.counters(session.session, day)
+    assert values["history:lid_unresolved"] == 2
+    assert values["history:denied"] == 3
+    for key in fake_redis.data:
+        assert "123456789012345" not in key
+
+
+def test_gate_stats_command_shows_the_lid_counter(session, fake_redis):
+    from io import StringIO
+
+    from django.core.management import call_command
+
+    gate.handle(history_event(session, [history_message("123456789012345@lid")]))
+    out = StringIO()
+    call_command("waweb_gate_stats", "--days", "1", stdout=out)
+    assert "history:lid_unresolved=1" in out.getvalue()
+    assert "123456789012345" not in out.getvalue()

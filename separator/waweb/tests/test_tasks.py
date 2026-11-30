@@ -1,4 +1,5 @@
 import base64
+import re
 import logging
 from datetime import timedelta
 from pathlib import Path
@@ -13,17 +14,31 @@ from separator.waweb.models import HistoryComment, Server, Session
 
 from .conftest import ALLOWED, OWN, SECRET_TEXT, jid, upsert
 
+STRANGER_2 = "15550100009"
+
 pytestmark = pytest.mark.django_db
 
 
 class FakeResponse:
-    def __init__(self, status_code=200, payload=None):
+    def __init__(self, status_code=200, payload=None, raw=None):
         self.status_code = status_code
         self._payload = payload or {}
+        self._raw = raw
         self.text = "body withheld"
+        self.closed = False
 
     def json(self):
         return self._payload
+
+    def iter_content(self, chunk_size=1):
+        import json as _json
+
+        body = self._raw if self._raw is not None else _json.dumps(self._payload).encode()
+        for start in range(0, len(body), chunk_size):
+            yield body[start : start + chunk_size]
+
+    def close(self):
+        self.closed = True
 
 
 @pytest.fixture()
@@ -33,9 +48,13 @@ def evolution(monkeypatch):
     answers = {}
 
     def post(url, json=None, headers=None, **kwargs):
-        calls.append({"url": url, "json": json})
+        calls.append({"url": url, "json": json, "kwargs": kwargs})
         for suffix, answer in answers.items():
             if suffix in url:
+                if isinstance(answer, Exception):
+                    raise answer
+                if callable(answer) and not isinstance(answer, FakeResponse):
+                    return answer()
                 return answer
         return FakeResponse(404)
 
@@ -108,15 +127,19 @@ def test_media_from_the_event_needs_no_evolution_download(session, evolution, to
     )
     tasks.event_processor(passed(event, queued))
     assert not any("getBase64FromMediaMessage" in call["url"] for call in evolution["calls"])
-    assert to_bitrix["files"] == [(content, "brochure.pdf")]
+    (stored, name), = to_bitrix["files"]
+    assert stored == content
+    assert re.fullmatch(r"waweb-[0-9a-f]{32}\.pdf", name)  # unique storage name
     (args, kwargs), = to_bitrix["sent"]
-    assert kwargs["attachments"][0]["name"] == "brochure.pdf"
+    assert kwargs["attachments"][0]["name"] == "brochure.pdf"  # the original name is only shown
 
 
 def test_media_name_without_file_name(session, evolution, to_bitrix, queued):
     event = media_event(session, "imageMessage", {"mimetype": "image/jpeg"}, inline=base64.b64encode(b"jpg").decode())
     tasks.event_processor(passed(event, queued))
-    assert to_bitrix["files"][0][1] == "3EB0TESTMSG1.jpg"
+    assert to_bitrix["files"][0][1].endswith(".jpg")
+    (args, kwargs), = to_bitrix["sent"]
+    assert kwargs["attachments"][0]["name"] == "3EB0TESTMSG1.jpg"
 
 
 def test_media_fallback_sends_the_whole_message(session, evolution, to_bitrix, queued):
@@ -133,7 +156,8 @@ def test_media_fallback_sends_the_whole_message(session, evolution, to_bitrix, q
             "message": {"audioMessage": {"mimetype": "audio/ogg; codecs=opus", "ptt": True, "mediaKey": "k"}},
         }
     }
-    assert to_bitrix["files"] == [(b"voice", "3EB0TESTMSG1.oga")]
+    assert to_bitrix["files"][0][0] == b"voice"
+    assert to_bitrix["sent"][0][1]["attachments"][0]["name"] == "3EB0TESTMSG1.oga"
 
 
 def test_failure_carries_no_event_data(session, evolution, monkeypatch, caplog, queued):
@@ -323,7 +347,10 @@ def test_run_schedule_writes_history_kept_in_dry_run_after_the_switch(session, m
     tasks.run_schedule()
     assert bitrix.calls == []
     session.filter_mode = Session.FILTER_ON
-    session.save()
+    session.save()  # the list is invalidated by the switch ...
+    tasks.run_schedule()
+    assert bitrix.calls == []
+    whitelist.publish(session, {ALLOWED: (501, 9001)})  # ... until a refresh after it
     tasks.run_schedule()
     assert "crm.timeline.comment.add" in bitrix.calls
     assert HistoryComment.objects.get(session=session).comment_id
@@ -466,7 +493,7 @@ def test_revocation_during_the_media_download_stops_delivery(session, evolution,
         list_changed(session)
         return base64.b64encode(b"jpg").decode(), "x.jpg"
 
-    monkeypatch.setattr(tasks, "_media_from_evolution", slow_download)
+    monkeypatch.setattr(tasks, "_download_media", slow_download)
     assert tasks.event_processor(event) == "no longer allowed"
     assert to_bitrix["files"] == [] and to_bitrix["sent"] == []
 
@@ -478,6 +505,252 @@ def test_mode_switch_during_the_media_download_stops_delivery(session, evolution
         Session.objects.filter(pk=session.pk).update(filter_mode=Session.FILTER_DRY_RUN)
         return base64.b64encode(b"jpg").decode(), "x.jpg"
 
-    monkeypatch.setattr(tasks, "_media_from_evolution", slow_download)
+    monkeypatch.setattr(tasks, "_download_media", slow_download)
     assert tasks.event_processor(event) == "filter not on"
     assert to_bitrix["files"] == [] and to_bitrix["sent"] == []
+
+
+
+# ------------------------------------------------- final review (Astra)
+
+
+GROUP = "120363000000000000@g.us"
+GROUP_SECRET = "Text from the excluded group 9931"
+
+
+def quoted_context():
+    return {
+        "stanzaId": "3EB0GROUPMSG",
+        "participant": jid(STRANGER_2),
+        "remoteJid": GROUP,
+        "quotedMessage": {"conversation": GROUP_SECRET, "imageMessage": {"caption": GROUP_SECRET}},
+    }
+
+
+def test_reply_privately_quote_never_reaches_the_queue(session, queued):
+    """WhatsApp "reply privately": a one-to-one message to an allowed number
+    quoting a message of a group. The queued task carries neither the quoted
+    text nor the group JID."""
+    from separator.waweb import gate
+
+    event = upsert(session, jid(ALLOWED), text="My private answer")
+    event["data"]["contextInfo"] = quoted_context()
+    event["data"]["message"]["messageContextInfo"] = {"deviceListMetadata": {"x": GROUP}}
+    event["data"]["message"]["extendedTextMessage"] = {"text": "x", "contextInfo": quoted_context()}
+    assert gate.handle(event) == gate.QUEUED
+    task = queued[-1]["args"][0]
+    assert GROUP_SECRET not in repr(task)
+    assert GROUP not in repr(task)
+    assert STRANGER_2 not in repr(task)
+    assert task == {
+        "event": "messages.upsert",
+        "instance": str(session.session),
+        "data": {
+            "_peer": ALLOWED,
+            "key": {"remoteJid": jid(ALLOWED), "fromMe": False, "id": "3EB0TESTMSG1"},
+            "messageType": "conversation",
+            "message": {"conversation": "My private answer"},
+            "pushName": "Test Name",
+            "messageTimestamp": 1764496800,
+            "source": "android",
+        },
+    }
+
+
+def test_media_keeps_only_the_download_fields(session, queued):
+    from separator.waweb import gate
+
+    event = media_event(
+        session,
+        "imageMessage",
+        {
+            "url": "https://mmg.example.test/x",
+            "directPath": "/v/x",
+            "mediaKey": {"0": 1, "1": 2},
+            "mimetype": "image/jpeg",
+            "fileLength": {"low": 2048, "high": 0, "unsigned": True},
+            "caption": "Plan",
+            "jpegThumbnail": {"0": 9},
+            "contextInfo": quoted_context(),
+        },
+    )
+    assert gate.handle(event) == gate.QUEUED
+    image = queued[-1]["args"][0]["data"]["message"]["imageMessage"]
+    assert set(image) == {"url", "directPath", "mediaKey", "mimetype", "fileLength", "caption"}
+    assert GROUP_SECRET not in repr(queued[-1])
+
+
+def test_history_items_carry_no_quote(session, queued):
+    from separator.waweb import gate
+
+    from .conftest import history_event, history_message
+
+    raw = history_message(jid(ALLOWED), text="Own text")
+    raw["contextInfo"] = quoted_context()
+    raw["message"]["extendedTextMessage"] = {"text": "Own text", "contextInfo": quoted_context()}
+    gate.handle(history_event(session, [raw]))
+    assert GROUP_SECRET not in repr(queued[-1]) and GROUP not in repr(queued[-1])
+
+
+def test_two_attachments_with_one_name_never_share_a_file(session, evolution, to_bitrix, queued):
+    for content in (b"first passport", b"second passport"):
+        event = media_event(
+            session,
+            "documentMessage",
+            {"fileName": "../../passport.pdf", "mimetype": "application/pdf"},
+            inline=base64.b64encode(content).decode(),
+        )
+        tasks.event_processor(passed(event, queued))
+    (first, first_name), (second, second_name) = to_bitrix["files"]
+    assert first_name != second_name
+    assert "/" not in first_name and ".." not in first_name
+    assert [call[1]["attachments"][0]["name"] for call in to_bitrix["sent"]] == ["passport.pdf", "passport.pdf"]
+
+
+@pytest.mark.parametrize(
+    "length",
+    [26 * 1024 * 1024, str(26 * 1024 * 1024), {"low": 26 * 1024 * 1024, "high": 0, "unsigned": True}],
+)
+def test_large_attachment_is_not_downloaded(session, evolution, to_bitrix, queued, length):
+    event = media_event(session, "videoMessage", {"mimetype": "video/mp4", "fileLength": length, "caption": "Tour"})
+    tasks.event_processor(passed(event, queued))
+    assert not any("getBase64FromMediaMessage" in call["url"] for call in evolution["calls"])
+    assert to_bitrix["files"] == []
+    (args, kwargs), = to_bitrix["sent"]
+    assert args[2] == "Tour\n[вложение 26 МБ — не загружено, смотрите в WhatsApp]"
+
+
+def test_download_is_cut_off_past_the_limit(session, evolution, to_bitrix, queued, settings):
+    settings.WAWEB_MAX_MEDIA_BYTES = 1000
+    answer = FakeResponse(201, raw=b'{"base64": "' + b"A" * 5000 + b'"}')
+    evolution["answers"]["getBase64FromMediaMessage"] = answer
+    event = media_event(session, "imageMessage", {"mimetype": "image/jpeg"})  # no fileLength given
+    tasks.event_processor(passed(event, queued))
+    assert answer.closed
+    call = next(c for c in evolution["calls"] if "getBase64FromMediaMessage" in c["url"])
+    assert call["kwargs"]["stream"] is True and call["kwargs"]["timeout"]
+    assert to_bitrix["files"] == []
+    assert "не загружено, смотрите в WhatsApp" in to_bitrix["sent"][0][0][2]
+
+
+def test_failed_download_sends_a_note_after_retries(session, evolution, to_bitrix, queued, no_sleep):
+    import requests
+
+    evolution["answers"]["getBase64FromMediaMessage"] = requests.ConnectionError("evolution down")
+    event = media_event(session, "audioMessage", {"mimetype": "audio/ogg", "ptt": True})
+    tasks.event_processor(passed(event, queued))
+    downloads = [c for c in evolution["calls"] if "getBase64FromMediaMessage" in c["url"]]
+    assert len(downloads) == tasks.MEDIA_ATTEMPTS == 3
+    assert no_sleep == [2, 5]
+    (args, kwargs), = to_bitrix["sent"]
+    assert args[2] == "[голосовое не загрузилось]"
+
+
+@pytest.mark.parametrize(
+    "msg_type, body, note",
+    [
+        ("imageMessage", {}, "[фото не загрузилось]"),
+        ("documentMessage", {"caption": "Contract"}, "Contract\n[документ не загрузился]"),
+        ("videoMessage", {}, "[видео не загрузилось]"),
+    ],
+)
+def test_failed_download_notes(session, evolution, to_bitrix, queued, msg_type, body, note):
+    event = media_event(session, msg_type, dict(body, mimetype="application/octet-stream"))
+    tasks.event_processor(passed(event, queued))
+    assert to_bitrix["sent"][0][0][2] == note
+
+
+def test_avatar_failure_does_not_lose_the_message(session, evolution, to_bitrix, queued):
+    import requests
+
+    evolution["answers"]["fetchProfilePictureUrl"] = requests.Timeout("slow")
+    tasks.event_processor(passed(upsert(session, jid(ALLOWED)), queued))
+    (args, kwargs), = to_bitrix["sent"]
+    assert args[2] == SECRET_TEXT and kwargs["profilepic_url"] is None
+    avatar = next(c for c in evolution["calls"] if "fetchProfilePictureUrl" in c["url"])
+    assert avatar["kwargs"]["timeout"] == 5
+
+
+def test_every_evolution_call_has_a_timeout():
+    import ast
+    import inspect
+
+    from separator.waweb import views
+
+    for module in (tasks, views):
+        tree = ast.parse(inspect.getsource(module))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in ("get", "post", "delete")
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "requests"
+            ):
+                assert any(kw.arg == "timeout" for kw in node.keywords), (module.__name__, node.lineno)
+
+
+# connection state (GET /instance/connectionState/{instance})
+
+
+@pytest.fixture()
+def state_api(monkeypatch):
+    calls = []
+    answers = []
+
+    def get(url, headers=None, **kwargs):
+        calls.append({"url": url, "kwargs": kwargs})
+        answer = answers.pop(0) if answers else FakeResponse(200, {"instance": {"state": "open"}})
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(tasks.requests, "get", get)
+    return {"calls": calls, "answers": answers}
+
+
+def test_open_session_reported_open_stays_quiet(session, state_api, alerts_sent):
+    assert tasks.check_connection_states() == 0
+    call, = state_api["calls"]
+    assert call["url"] == f"http://evolution:8080/instance/connectionState/{session.session}"
+    assert call["kwargs"]["timeout"] == 5
+    assert alerts_sent == []
+
+
+@pytest.mark.parametrize("answer, status", [
+    (FakeResponse(200, {"instance": {"instanceName": "x", "state": "close"}}), "close"),
+    (FakeResponse(200, {"instance": {"state": "connecting"}}), "connecting"),
+    (FakeResponse(404), "close"),
+])
+def test_confirmed_non_open_alerts_once(session, state_api, alerts_sent, answer, status):
+    state_api["answers"].append(answer)
+    assert tasks.check_connection_states() == 1
+    session.refresh_from_db()
+    assert session.status == status and session.disconnect_alerted
+    assert tasks.check_connection_states() == 0  # not "open" any more: not asked again
+    assert alerts_sent == [("alert-chat", tasks.DISCONNECT_ALERT)]
+
+
+def test_three_failed_checks_in_a_row_alert(session, state_api, alerts_sent):
+    import requests
+
+    state_api["answers"].extend([requests.ConnectionError("down"), FakeResponse(500), requests.Timeout("slow")])
+    assert tasks.check_connection_states() == 0
+    assert tasks.check_connection_states() == 0
+    assert tasks.check_connection_states() == 1
+    assert len(alerts_sent) == 1
+    session.refresh_from_db()
+    assert session.status == "open"  # unknown, not changed
+
+
+def test_a_good_check_resets_the_failures(session, state_api, alerts_sent):
+    import requests
+
+    state_api["answers"].extend([requests.ConnectionError("down"), requests.ConnectionError("down")])
+    tasks.check_connection_states()
+    tasks.check_connection_states()
+    tasks.check_connection_states()  # open
+    state_api["answers"].extend([requests.ConnectionError("down"), requests.ConnectionError("down")])
+    tasks.check_connection_states()
+    tasks.check_connection_states()
+    assert alerts_sent == []

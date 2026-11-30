@@ -350,3 +350,50 @@ def test_portal_change_deletes_the_history(session, portal, queued, django_captu
         session.line = None
         session.save()
     assert not HistoryMessage.objects.filter(session=session).exists()
+
+
+
+# ------------------------------------------------- final review (Astra)
+
+
+@pytest.mark.parametrize(
+    "old, new",
+    [
+        (Session.FILTER_OFF, Session.FILTER_ON),
+        (Session.FILTER_OFF, Session.FILTER_DRY_RUN),
+        (Session.FILTER_DRY_RUN, Session.FILTER_ON),
+    ],
+)
+def test_leaving_off_or_entering_on_invalidates_the_list(session, queued, old, new, django_capture_on_commit_callbacks):
+    from separator.waweb import gate
+
+    from .conftest import upsert, jid
+
+    Session.objects.filter(pk=session.pk).update(filter_mode=old)
+    session.refresh_from_db()
+    version = session.allowed_version
+    with django_capture_on_commit_callbacks(execute=True):
+        session.filter_mode = new
+        session.save()
+    session.refresh_from_db()
+    assert session.allowed_version == version + 1 and session.allowed_refreshed_at is None
+    assert AllowedPhone.objects.filter(session=session).count() == 0
+    assert [call["task"] for call in queued] == ["refresh_allowed"]
+    # nothing passes until a refresh after the switch
+    assert gate.handle(upsert(session, jid(ALLOWED))) in (gate.DROPPED, gate.COUNTED)
+    assert [call["task"] for call in queued] == ["refresh_allowed"]
+
+
+def test_on_to_dry_run_keeps_the_list(session, queued, django_capture_on_commit_callbacks):
+    with django_capture_on_commit_callbacks(execute=True):
+        session.filter_mode = Session.FILTER_DRY_RUN
+        session.save()
+    assert AllowedPhone.objects.filter(session=session).count() == 2
+    assert queued == []
+
+
+def test_max_age_is_two_hours_by_default():
+    from django.conf import settings as django_settings
+
+    assert django_settings.WAWEB_WHITELIST_MAX_AGE == 2 * 3600
+    assert whitelist.max_age_seconds() == 2 * 3600
