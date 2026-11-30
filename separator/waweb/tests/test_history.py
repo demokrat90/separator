@@ -277,3 +277,69 @@ def test_add_is_reserved_atomically(session):
     assert history._reserve_add(second, now) is False
     later = now + timedelta(seconds=history.ADD_SETTLE_SECONDS + 1)
     assert history._reserve_add(second, later) is True
+
+
+
+# ------------------------------------------------- review round 2
+
+
+def test_nul_is_removed_the_rest_is_kept(session):
+    from separator.waweb import gate
+
+    raw = {
+        "key": {"remoteJid": f"{ALLOWED}@s.whatsapp.net", "fromMe": False, "id": "H\x001"},
+        "messageType": "imageMessage",
+        "message": {"imageMessage": {"caption": "Pla\x00n"}},
+        "messageTimestamp": TS,
+    }
+    slim = gate.history_item(raw, ALLOWED)
+    assert slim["text"] == "[фото] Plan" and slim["id"] == "H1"
+    # store() cleans whatever reaches it, too
+    assert history.store(session.pk, [slim, item(msg_id="H\x002", text="a\x00b")]) == 2
+    texts = dict(HistoryMessage.objects.values_list("message_id", "text"))
+    assert texts == {"H1": "[фото] Plan", "H2": "ab"}
+
+
+def two_deals(session):
+    history.store(session.pk, [item(text="One"), item(msg_id="H2", phone=ALLOWED_2, text="Two")])
+
+
+def test_list_change_during_the_pass_stops_it(session, bitrix):
+    two_deals(session)
+    real = bitrix.__call__
+
+    def meanwhile(appinstance, method, params=None, timeout=None, b24_user_id=None):
+        answer = real(appinstance, method, params, timeout, b24_user_id)
+        if method == "crm.timeline.comment.add":
+            Session.objects.filter(pk=session.pk).update(allowed_version=session.allowed_version + 5)
+        return answer
+
+    assert history.sync(session.pk, call_method=meanwhile, now=quiet_now()) == {history.ADDED: 1, history.STOPPED: 1}
+    assert [deal for deal, _ in bitrix.comments.values()] == [9001]
+
+
+@pytest.mark.parametrize("mode", [Session.FILTER_OFF, Session.FILTER_DRY_RUN])
+def test_mode_change_right_before_a_write_stops_it(session, bitrix, mode):
+    two_deals(session)
+    real = bitrix.__call__
+
+    def meanwhile(appinstance, method, params=None, timeout=None, b24_user_id=None):
+        if method == "crm.timeline.comment.list":
+            Session.objects.filter(pk=session.pk).update(filter_mode=mode)
+        return real(appinstance, method, params, timeout, b24_user_id)
+
+    assert history.sync(session.pk, call_method=meanwhile, now=quiet_now()) == {history.STOPPED: 1}
+    assert "crm.timeline.comment.add" not in bitrix.calls
+    assert bitrix.comments == {}
+
+
+def test_guard_also_stops_an_update(session, bitrix):
+    history.store(session.pk, [item(text="First")])
+    history.sync(session.pk, call_method=bitrix, now=quiet_now())
+    history.store(session.pk, [item(msg_id="H2", ts=TS + 60, text="Second")])
+    comment = HistoryComment.objects.get(deal_id=9001)
+    result = history.sync_deal(
+        session, 9001, {ALLOWED}, None, bitrix, now=quiet_now(), guard=lambda: False
+    )
+    assert result == history.STOPPED
+    assert bitrix.comments[comment.comment_id][1].endswith("First")

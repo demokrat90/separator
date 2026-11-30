@@ -93,27 +93,64 @@ class Session(models.Model):
     def __str__(self):
         return f"Session: {self.session}, Phone: {self.phone or 'Not connected'}"
 
+    # The state of the list belongs to whitelist.publish() (under a lock on
+    # this row) and to the scope change below. An ordinary save() never writes
+    # it: a Session loaded before a publish would otherwise put the old version
+    # back and reopen the old list. Only an explicit update_fields names them.
+    ALLOWED_STATE_FIELDS = ("allowed_version", "allowed_refreshed_at", "allowed_stale_alerted")
+
     def save(self, *args, **kwargs):
+        from django.db import transaction
+
+        if self._state.adding or self.pk is None or kwargs.get("force_insert"):
+            return super().save(*args, **kwargs)
         update_fields = kwargs.get("update_fields")
-        scope_changed = False
-        if self.pk and (
-            update_fields is None
-            or {name.removesuffix("_id") for name in self.ALLOWED_SCOPE_FIELDS} & {
-                name.removesuffix("_id") for name in update_fields
-            }
-        ):
-            old = Session.objects.filter(pk=self.pk).values(*self.ALLOWED_SCOPE_FIELDS).first()
+        if update_fields is None:
+            update_fields = [
+                field.name
+                for field in self._meta.concrete_fields
+                if not field.primary_key and field.name not in self.ALLOWED_STATE_FIELDS
+            ]
+        else:
+            update_fields = list(update_fields)
+        kwargs["update_fields"] = update_fields
+        touched = {name.removesuffix("_id") for name in update_fields}
+        scope_fields = {name.removesuffix("_id") for name in self.ALLOWED_SCOPE_FIELDS}
+        with transaction.atomic():
+            old = None
+            if touched & scope_fields:
+                old = (
+                    Session.objects.select_for_update()
+                    .filter(pk=self.pk)
+                    .values(*self.ALLOWED_SCOPE_FIELDS)
+                    .first()
+                )
+            result = super().save(*args, **kwargs)
             if old is not None:
-                scope_changed = self.scope_of(*(old[name] for name in self.ALLOWED_SCOPE_FIELDS)) != self.allowed_scope()
-        if scope_changed:
-            self.allowed_refreshed_at = None
-            self.allowed_version = (self.allowed_version or 0) + 1
-            if update_fields is not None:
-                kwargs["update_fields"] = list(update_fields) + ["allowed_refreshed_at", "allowed_version"]
-        super().save(*args, **kwargs)
-        if scope_changed:
-            AllowedPhone.objects.filter(session=self).delete()
-            self._queue_refresh()
+                old_scope = self.scope_of(*(old[name] for name in self.ALLOWED_SCOPE_FIELDS))
+                if old_scope != self.allowed_scope():
+                    self._scope_changed(old)
+        return result
+
+    def _scope_changed(self, old):
+        """Inside save()'s transaction, the row locked: the list is emptied and
+        the version moved on from the locked row's value. If the portal
+        changed, the history kept for the old portal is deleted (it is never
+        moved to another portal)."""
+        from django.db.models import F
+
+        AllowedPhone.objects.filter(session=self).delete()
+        Session.objects.filter(pk=self.pk).update(
+            allowed_version=F("allowed_version") + 1, allowed_refreshed_at=None, allowed_stale_alerted=False
+        )
+        fresh = Session.objects.filter(pk=self.pk).values(*self.ALLOWED_STATE_FIELDS).first()
+        for name, value in fresh.items():
+            setattr(self, name, value)
+        old_portal = portal_id_of(old["app_instance_id"], old["line_id"])
+        if old_portal is not None and old_portal != portal_id_of(self.app_instance_id, self.line_id):
+            HistoryMessage.objects.filter(session=self).delete()
+            HistoryComment.objects.filter(session=self).delete()
+        self._queue_refresh()
 
     def _queue_refresh(self):
         from django.db import transaction
@@ -138,6 +175,16 @@ class Session(models.Model):
             if part.isdigit() and int(part) > 0 and int(part) not in ids:
                 ids.append(int(part))
         return ids
+
+
+def portal_id_of(app_instance_id, line_id):
+    """The Bitrix portal a session's list and history belong to: its app
+    instance's, else its line's. None if neither is set."""
+    if app_instance_id:
+        return AppInstance.objects.filter(pk=app_instance_id).values_list("portal_id", flat=True).first()
+    if line_id:
+        return Line.objects.filter(pk=line_id).values_list("portal_id", flat=True).first()
+    return None
 
 
 class AllowedPhone(models.Model):

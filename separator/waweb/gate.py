@@ -268,13 +268,21 @@ def history_item(raw, number):
     text = history_text(raw.get("messageType"), raw.get("message") or {})
     if text is None:
         return None
+    message_id = no_nul(message_id)
+    if not message_id:
+        return None
     return {
         "id": message_id,
         "phone": number,
         "from_me": bool(key.get("fromMe")),
         "ts": timestamp,
-        "text": text[:HISTORY_TEXT_MAX],
+        "text": no_nul(text)[:HISTORY_TEXT_MAX],
     }
+
+
+def no_nul(value):
+    """Postgres text cannot hold NUL: it is removed, the rest is kept."""
+    return str(value or "").replace("\x00", "")
 
 
 def _history(session, event_data, allowed):

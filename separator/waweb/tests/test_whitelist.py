@@ -271,3 +271,82 @@ def test_no_app_instance(session, bitrix):
     session.line = None
     assert whitelist.refresh(session, call_method=bitrix) == whitelist.FAILED
     assert bitrix.calls == []
+
+
+# ------------------------------------------------- review round 2
+
+
+def test_a_stale_session_object_cannot_roll_the_list_back(session, bitrix):
+    """A Session loaded before a publish (an admin form, a web request) and
+    saved after it never puts the old version and its old list back."""
+    stale = Session.objects.get(pk=session.pk)
+    old_version = stale.allowed_version
+    assert ALLOWED in whitelist.session_allowed_map(stale)
+
+    # the export revokes ALLOWED (its deal is gone) and publishes a new version
+    revoked = FakeBitrix(deals={31: [(110, 3)]}, deal_contacts={110: [3]}, contacts={3: ["+1-555-010-0005"]})
+    assert whitelist.refresh(Session.objects.get(pk=session.pk), call_method=revoked) == whitelist.REFRESHED
+
+    stale.status = "connecting"
+    stale.save()  # an ordinary full save of the old object
+    row = Session.objects.get(pk=session.pk)
+    assert row.status == "connecting"
+    assert row.allowed_version == old_version + 1
+    assert ALLOWED not in whitelist.session_allowed_map(row)
+    assert ALLOWED not in set(AllowedPhone.objects.filter(session=session).values_list("phone", flat=True))
+
+
+def test_explicit_update_fields_may_name_the_state(session):
+    Session.objects.filter(pk=session.pk).update(allowed_version=50)
+    session.allowed_version = 7
+    session.save(update_fields=["allowed_version"])  # the caller asked for it explicitly
+    assert Session.objects.get(pk=session.pk).allowed_version == 7
+
+
+def test_broken_contact_binding_row_fails_the_export(session, bitrix):
+    bitrix.deal_contacts[101] = [2, None]
+    before = AllowedPhone.objects.filter(session=session).count()
+    assert whitelist.refresh(session, call_method=bitrix) == whitelist.FAILED
+    assert AllowedPhone.objects.filter(session=session).count() == before
+
+
+def test_deal_gone_between_calls_drops_all_its_contacts(session, bitrix):
+    # deal 110 (primary contact 3) is in crm.deal.list but NOT_FOUND in the batch
+    bitrix.batch_errors = {"d110": {"error": "NOT_FOUND", "error_description": "Not found"}}
+    assert whitelist.refresh(session, call_method=bitrix) == whitelist.REFRESHED
+    assert not AllowedPhone.objects.filter(session=session, phone="15550100005").exists()
+    assert AllowedPhone.objects.filter(session=session, phone=ALLOWED).exists()
+
+
+def test_portal_change_deletes_the_history(session, portal, queued, django_capture_on_commit_callbacks):
+    from separator.bitrix.models import AppInstance, Bitrix
+    from separator.waweb.models import HistoryComment, HistoryMessage
+
+    def with_history():
+        HistoryMessage.objects.create(session=session, phone=ALLOWED, deal_id=9001, message_id="H1", sent_at="2026-11-30T10:00:00Z", text="x")
+        HistoryComment.objects.create(session=session, deal_id=9001, comment_id=700)
+
+    # another app instance on the SAME portal: the history stays
+    with_history()
+    same_portal = AppInstance.objects.create(portal=portal["portal"], auth_status="L")
+    with django_capture_on_commit_callbacks(execute=True):
+        session.app_instance = same_portal
+        session.save()
+    assert HistoryMessage.objects.filter(session=session).count() == 1
+    assert HistoryComment.objects.filter(session=session).count() == 1
+
+    # another portal: the history and its comment records are deleted
+    other = AppInstance.objects.create(portal=Bitrix.objects.create(domain="other.example.test", member_id="m2"), auth_status="L")
+    with django_capture_on_commit_callbacks(execute=True):
+        session.app_instance = other
+        session.save()
+    assert not HistoryMessage.objects.filter(session=session).exists()
+    assert not HistoryComment.objects.filter(session=session).exists()
+
+    # removing the portal altogether counts as a change too
+    with_history()
+    with django_capture_on_commit_callbacks(execute=True):
+        session.app_instance = None
+        session.line = None
+        session.save()
+    assert not HistoryMessage.objects.filter(session=session).exists()

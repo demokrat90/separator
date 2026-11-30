@@ -441,3 +441,43 @@ def test_setup_evolution_never_writes_a_default_key(server, monkeypatch):
     monkeypatch.setenv("EVOLUTION_API_KEY", "key-from-env")
     call_command("setup_evolution")
     assert Server.objects.get(pk=server.pk).api_key == "key-from-env"
+
+
+
+# ------------------------------------------------- review round 2
+
+
+def test_off_after_on_delivers_nothing(session, evolution, to_bitrix, queued):
+    event = passed(upsert(session, jid(ALLOWED)), queued)
+    Session.objects.filter(pk=session.pk).update(filter_mode=Session.FILTER_OFF)
+    assert tasks.event_processor(event) == "filter not on"
+    assert evolution["calls"] == [] and to_bitrix["sent"] == [] and to_bitrix["files"] == []
+
+
+def test_revocation_during_the_media_download_stops_delivery(session, evolution, to_bitrix, queued, monkeypatch):
+    from separator.waweb.models import AllowedPhone
+
+    from .conftest import list_changed
+
+    event = passed(media_event(session, "imageMessage", {"mimetype": "image/jpeg"}), queued)
+
+    def slow_download(*args, **kwargs):
+        AllowedPhone.objects.filter(session=session, phone=ALLOWED).delete()
+        list_changed(session)
+        return base64.b64encode(b"jpg").decode(), "x.jpg"
+
+    monkeypatch.setattr(tasks, "_media_from_evolution", slow_download)
+    assert tasks.event_processor(event) == "no longer allowed"
+    assert to_bitrix["files"] == [] and to_bitrix["sent"] == []
+
+
+def test_mode_switch_during_the_media_download_stops_delivery(session, evolution, to_bitrix, queued, monkeypatch):
+    event = passed(media_event(session, "imageMessage", {"mimetype": "image/jpeg"}), queued)
+
+    def slow_download(*args, **kwargs):
+        Session.objects.filter(pk=session.pk).update(filter_mode=Session.FILTER_DRY_RUN)
+        return base64.b64encode(b"jpg").decode(), "x.jpg"
+
+    monkeypatch.setattr(tasks, "_media_from_evolution", slow_download)
+    assert tasks.event_processor(event) == "filter not on"
+    assert to_bitrix["files"] == [] and to_bitrix["sent"] == []

@@ -25,7 +25,11 @@ class SessionAdmin(admin.ModelAdmin):
     list_display = ('session', 'server', 'phone', 'date_end', 'status', 'filter_mode', 'owner')
     search_fields = ("session", 'phone', "owner__email", "line__name")
     list_filter = ("status", "server", "filter_mode")
-    readonly_fields = ('session', 'allowed_refreshed_at', 'status_changed_at', 'allowed_count')
+    # The state of the allowed list is written by whitelist.publish() only.
+    readonly_fields = (
+        'session', 'allowed_refreshed_at', 'allowed_version', 'allowed_stale_alerted',
+        'status_changed_at', 'allowed_count',
+    )
 
     @admin.display(description="Allowed numbers")
     def allowed_count(self, obj):

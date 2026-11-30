@@ -66,8 +66,13 @@ FAILED = "failed"
 WAITING = "waiting"
 SKIPPED = "skipped"
 UNKNOWN = "unknown"  # our comment may exist beyond the searched pages
+STOPPED = "stopped"  # the mode or the list changed during the pass
 
 _UNKNOWN = object()
+
+
+class _Stopped(Exception):
+    """guard() refused right before a write."""
 
 
 # ------------------------------------------------------------------- storing
@@ -77,6 +82,7 @@ def store(session_pk, items):
     """Save the allowed history messages of one batch. Returns how many were
     new. A number not in the current list (or a session not filtered 'on' or
     'dry_run') is not stored. Idempotent: the unique key decides."""
+    from .gate import no_nul
     from .models import HistoryMessage, Session
     from .whitelist import session_allowed_map
 
@@ -96,12 +102,15 @@ def store(session_pk, items):
             sent_at = datetime.fromtimestamp(int(item.get("ts")), tz=dt_timezone.utc)
         except (TypeError, ValueError, OverflowError, OSError):
             continue
+        message_id = no_nul(item.get("id"))[:128]
+        if not message_id:
+            continue
         _, was_created = HistoryMessage.objects.get_or_create(
             session=session,
             phone=phone,
-            message_id=str(item.get("id") or "")[:128],
+            message_id=message_id,
             from_me=bool(item.get("from_me")),
-            defaults={"deal_id": deal_id, "sent_at": sent_at, "text": str(item.get("text") or "")},
+            defaults={"deal_id": deal_id, "sent_at": sent_at, "text": no_nul(item.get("text"))},
         )
         created += int(was_created)
     mark_batch(session_pk)
@@ -244,10 +253,11 @@ def _reserve_add(comment, now):
     return bool(taken)
 
 
-def sync_deal(session, deal_id, phones, appinstance, call_method, now=None):
+def sync_deal(session, deal_id, phones, appinstance, call_method, now=None, guard=None):
     """Write the history of `phones` (the numbers whose current deal this is)
     into the deal's comment. Returns a result code; RETRY means Bitrix did not
-    answer properly (the caller stops for this run)."""
+    answer properly, STOPPED that guard() said no right before a write (the
+    caller stops for this run either way)."""
     from separator.waq import transcript as waq_transcript
 
     from .models import HistoryComment, HistoryMessage
@@ -280,7 +290,12 @@ def sync_deal(session, deal_id, phones, appinstance, call_method, now=None):
         comment.save()
         return result
 
+    def allowed_now():
+        return guard is None or guard()
+
     def update(comment_id):
+        if not allowed_now():
+            raise _Stopped()
         answer = call_method(
             appinstance,
             "crm.timeline.comment.update",
@@ -293,6 +308,8 @@ def sync_deal(session, deal_id, phones, appinstance, call_method, now=None):
     if comment.comment_id:
         try:
             new_id = update(comment.comment_id)
+        except _Stopped:
+            return STOPPED
         except Exception as exc:
             if waq_transcript._http_status(exc) == 400 and waq_transcript._bitrix_error_code(exc) == "NOT_FOUND":
                 logger.warning("waweb: history comment of deal %s is gone, adding a new one", deal_id)
@@ -319,6 +336,8 @@ def sync_deal(session, deal_id, phones, appinstance, call_method, now=None):
     if found:
         try:
             new_id = update(found)
+        except _Stopped:
+            return STOPPED
         except Exception as exc:
             logger.error("waweb: adopted history comment update failed for deal %s: %s", deal_id, _brief(exc))
             return RETRY
@@ -326,6 +345,8 @@ def sync_deal(session, deal_id, phones, appinstance, call_method, now=None):
             return RETRY
         return saved(new_id, UPDATED)
 
+    if not allowed_now():
+        return STOPPED
     if not _reserve_add(comment, now):
         # The last add got no answer and may still land: wait, then adopt it.
         return WAITING
@@ -383,6 +404,26 @@ def sync(session_pk, call_method=None, now=None):
         deals = deals_to_write(session, session_allowed_map(session))
         if not deals:
             return counts
+        start_version = session.allowed_version
+
+        def guard():
+            # Read fresh before every write: still "on", the same list (a new
+            # version ends the pass; the next run_schedule starts over), not
+            # expired.
+            from .whitelist import is_fresh
+
+            row = (
+                Session.objects.filter(pk=session_pk)
+                .values("filter_mode", "allowed_version", "allowed_refreshed_at")
+                .first()
+            )
+            return (
+                row is not None
+                and row["filter_mode"] == Session.FILTER_ON
+                and row["allowed_version"] == start_version
+                and is_fresh(row["allowed_refreshed_at"])
+            )
+
         appinstance = app_instance(session)
         if appinstance is None:
             logger.error("waweb: history comments not written for session %s: no Bitrix app instance", session_pk)
@@ -390,11 +431,14 @@ def sync(session_pk, call_method=None, now=None):
         if call_method is None:
             from separator.bitrix.crest import call_method
         for deal_id in sorted(deals):
-            result = sync_deal(session, deal_id, deals[deal_id], appinstance, call_method, now=now)
+            if not guard():
+                counts[STOPPED] = counts.get(STOPPED, 0) + 1
+                break
+            result = sync_deal(session, deal_id, deals[deal_id], appinstance, call_method, now=now, guard=guard)
             if result != UNCHANGED:
                 counts[result] = counts.get(result, 0) + 1
-            if result == RETRY:
-                break  # a sick Bitrix: the next run tries again
+            if result in (RETRY, STOPPED):
+                break  # a sick Bitrix or a changed list: the next run starts over
     except Exception as exc:
         logger.error("waweb: history sync failed for session %s: %s", session_pk, type(exc).__name__)
     return counts

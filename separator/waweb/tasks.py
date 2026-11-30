@@ -248,15 +248,11 @@ def event_processor(event_data):
         else:
             return "no checked peer"
 
-        # Checked again right before anything is fetched or delivered: the
-        # mode or the list may have changed since the gate let it through.
-        if session.filter_mode != Session.FILTER_OFF:
-            from .whitelist import session_allowed_map
-
-            if session.filter_mode != Session.FILTER_ON:
-                return "filter not on"
-            if peer not in session_allowed_map(session):
-                return "no longer allowed"
+        # Checked again before anything is fetched, and once more right
+        # before delivery: the mode or the list may have changed meanwhile.
+        refused = _delivery_refused(session.pk, peer)
+        if refused:
+            return refused
 
         pushName = data.get("pushName")
         if pushName:
@@ -380,6 +376,12 @@ def event_processor(event_data):
             if file_body:
                 file_data = {"fileName": fileName}
         
+        # The last check before the attachment is saved and the message goes
+        # to Bitrix (the media download above may have taken a while).
+        refused = _delivery_refused(session.pk, peer)
+        if refused:
+            return refused
+
         try:
             
             # отправка сообщения в битрикс
@@ -462,6 +464,27 @@ def event_processor(event_data):
         except Exception as e:
             logger.error("waweb: %s not delivered to Bitrix (%s)", event, type(e).__name__)
             raise WawebEventError(f"{event}: {type(e).__name__}") from None
+
+
+def _delivery_refused(session_pk, peer):
+    """None if the message may go to Bitrix now, else the reason. Read fresh
+    from the database every time: only filter mode "on" delivers (a session
+    switched to dry_run or off after the gate let the message in delivers
+    nothing), and only to a number in the current list."""
+    from .whitelist import allowed_map
+
+    row = (
+        Session.objects.filter(pk=session_pk)
+        .values("filter_mode", "allowed_version", "allowed_refreshed_at")
+        .first()
+    )
+    if row is None:
+        return "no session"
+    if row["filter_mode"] != Session.FILTER_ON:
+        return "filter not on"
+    if not peer or peer not in allowed_map(session_pk, row["allowed_version"], row["allowed_refreshed_at"]):
+        return "no longer allowed"
+    return None
 
 
 def _media_from_event(message, media, message_id):

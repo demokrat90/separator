@@ -228,14 +228,19 @@ def collect(call_method, appinstance, responsible_ids):
     for key, error in errors.items():
         if not _not_found(error):
             raise RefreshError("crm.deal.contact.items.get refused")
+        # The deal is gone: none of its contacts count, not even the primary
+        # one crm.deal.list gave a moment ago.
+        deal_contacts.pop(_int(str(key)[1:]), None)
     for key, rows in items.items():
         deal_id = _int(str(key)[1:])
         if deal_id not in deal_contacts or not isinstance(rows, list):
             raise RefreshError("crm.deal.contact.items.get: unexpected answer")
         for row in rows:
+            # A broken binding row is a broken export, not a row to skip.
             contact_id = _int(row.get("CONTACT_ID")) if isinstance(row, dict) else None
-            if contact_id:
-                deal_contacts[deal_id].add(contact_id)
+            if not contact_id:
+                raise RefreshError("crm.deal.contact.items.get: a row without a contact")
+            deal_contacts[deal_id].add(contact_id)
 
     contact_ids = sorted({contact_id for ids in deal_contacts.values() for contact_id in ids})
     if not contact_ids:
