@@ -236,15 +236,10 @@ def event_processor(event_data):
             raise Exception({'sender not found'})
         
         # The customer's number was checked by the gate and handed over as
-        # data["_peer"]; it is never worked out again here. Without it only a
-        # group of a legacy ("off") session that does not ignore groups may
-        # pass (the gate decided that too).
-        remote_jid_raw = key_data.get('remoteJid')
+        # data["_peer"]; it is never worked out again here.
         peer = data.get("_peer")
         if peer:
             remote_user = f"{peer}@s.whatsapp.net"
-        elif session.filter_mode == Session.FILTER_OFF and isinstance(remote_jid_raw, str) and remote_jid_raw.endswith("@g.us"):
-            remote_user = remote_jid_raw
         else:
             return "no checked peer"
 

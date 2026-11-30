@@ -25,10 +25,9 @@ Rules:
   phone is linked, so it is kept from a dry run too (the deal comments are
   written only once the session is "on", see history.sync).
 - Session.filter_mode: "on" queues allowed chats; "dry_run" queues no live
-  message (only the counters move) but keeps the allowed history; "off" is the
-  old behaviour for legacy sessions (not used for a broker's personal phone):
-  one-to-one chats, plus groups if the session's groups_ignore is off; never
-  statuses, broadcasts or newsletters; never the history.
+  message (only the counters move) but keeps the allowed history; "off" means
+  switched off: no message event at all (messages.upsert, send.message,
+  messages.set) is accepted, only connection.update passes.
 - Counters: Redis INCR per session, day, live/history and allowed/denied. No
   number and no text is ever logged or counted.
 - Nothing here calls Evolution or Bitrix: one indexed query per event.
@@ -388,29 +387,16 @@ def handle(event_data):
 
     mode = session["filter_mode"]
     data = event_data.get("data")
+    if mode == Session.FILTER_OFF:
+        # "off" = switched off: no message event of any kind is accepted.
+        return DROPPED
     if event == EVENT_HISTORY:
-        if mode == Session.FILTER_OFF:
-            return IGNORED  # never handled by event_processor
         return _history(session, event_data, _allowed(session))
 
     if not isinstance(data, dict):
         return DROPPED
     key = data.get("key")
-    kind = chat_kind(key)
     number = peer_number(key)
-    if mode == Session.FILTER_OFF:
-        # Legacy sessions only: the old behaviour, minus statuses / broadcasts
-        # / newsletters, and groups only when the session does not ignore them.
-        if kind == CHAT_GROUP and not session["groups_ignore"]:
-            data.pop("_peer", None)
-        elif number:
-            data["_peer"] = number
-        else:
-            return DROPPED
-        event_data.pop("apikey", None)
-        _queue_event(event_data)
-        return QUEUED
-
     allowed = bool(number) and number in _allowed(session)
     _count(session["session"], "live", allowed)
     if mode != Session.FILTER_ON:

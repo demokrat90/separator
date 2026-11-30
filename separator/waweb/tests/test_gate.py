@@ -183,23 +183,25 @@ def test_connection_update_of_an_unknown_session_is_dropped(session, queued):
     assert queued[0]["args"][0]["data"] == {"state": "open"}
 
 
-def test_off_is_the_legacy_behaviour_only(session, queued):
-    # "off" is for legacy sessions, never for a broker's personal phone.
+def test_off_accepts_no_message_event(session, queued):
+    # "off" = switched off: only the connection state passes.
     session.filter_mode = Session.FILTER_OFF
-    session.save()
-    assert gate.handle(upsert(session, jid(STRANGER))) == gate.QUEUED
-    assert queued[-1]["args"][0]["data"]["_peer"] == STRANGER
-    # groups only when the session does not ignore them (groups_ignore defaults to True)
-    assert gate.handle(upsert(session, "120363000000000000@g.us")) == gate.DROPPED
     session.groups_ignore = False
     session.save()
-    assert gate.handle(upsert(session, "120363000000000000@g.us", remoteJidAlt=jid(ALLOWED))) == gate.QUEUED
-    assert "_peer" not in queued[-1]["args"][0]["data"]
-    # statuses, broadcasts, newsletters, bare LIDs never
-    for remote in ("status@broadcast", "1764496800@broadcast", "120363000000000001@newsletter", "123456789012345@lid"):
-        assert gate.handle(upsert(session, remote)) == gate.DROPPED
-    assert gate.handle(history_event(session, [history_message(jid(STRANGER))])) == gate.IGNORED
-    assert [call["task"] for call in queued] == ["event_processor", "event_processor"]
+    events = [
+        upsert(session, jid(ALLOWED)),
+        upsert(session, jid(STRANGER)),
+        upsert(session, jid(ALLOWED), event="send.message", from_me=True),
+        upsert(session, "120363000000000000@g.us", remoteJidAlt=jid(ALLOWED)),
+        upsert(session, "status@broadcast"),
+        history_event(session, [history_message(jid(ALLOWED))]),
+    ]
+    for event in events:
+        assert gate.handle(event) == gate.DROPPED
+    assert queued == []
+    connection = {"event": "connection.update", "instance": str(session.session), "data": {"state": "close"}}
+    assert gate.handle(connection) == gate.QUEUED
+    assert [call["task"] for call in queued] == ["event_processor"]
 
 
 def test_no_customer_number_goes_into_sql(session, queued):
