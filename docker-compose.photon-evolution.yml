@@ -106,7 +106,11 @@ services:
       SERVER_DISABLE_MANAGER: "true"
       SSL_CONF_PRIVKEY: ""
       SSL_CONF_FULLCHAIN: ""
-      CORS_ORIGIN: http://evolution:8080
+      # "*" is required: Evolution 2.3.8 rejects requests WITHOUT an Origin
+      # header ("Not allowed by CORS", 500) unless the list holds "*", and
+      # Separator calls it server-to-server. No port is published, so "*"
+      # opens nothing outside separator-net.
+      CORS_ORIGIN: "*"
       LANGUAGE: en
 
       AUTHENTICATION_API_KEY: ${EVOLUTION_API_KEY:?set EVOLUTION_API_KEY in .env}
