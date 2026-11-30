@@ -14,6 +14,7 @@ from separator.waweb.models import Session
 from django.conf import settings
 import separator.bitrix.utils as bitrix_utils
 import separator.bitrix.tasks as bitrix_tasks
+from django.db import InterfaceError, OperationalError
 
 redis_client = redis.StrictRedis.from_url(settings.REDIS_URL)
 logger = logging.getLogger("django")
@@ -172,10 +173,8 @@ def event_processor(event_data):
     
     event = event_data.get("event")
     data = event_data.get("data", {})
-    apikey = event_data.get('apikey')
-    if apikey and session.apikey != apikey:
-        session.apikey = apikey
-        session.save()
+    # The event's "apikey" is never taken over: the gate drops it, and the
+    # server key (or the one set in the admin) is what Separator uses.
 
     server = session.server
     headers = {"apikey": session.apikey or server.api_key}
@@ -184,7 +183,7 @@ def event_processor(event_data):
         state = data.get('state')
         _note_state(session, state)
 
-        if state == "open":
+        if state == "open" and data.get("wuid"):
             wuid = data.get("wuid")
             number = wuid.split("@")[0]
             check_sessions = Session.objects.filter(phone=number).exclude(session=sessionid)
@@ -236,22 +235,28 @@ def event_processor(event_data):
         else:
             raise Exception({'sender not found'})
         
-        # Определение remote_user (ID чата)
-        addressingMode = key_data.get('addressingMode')
+        # The customer's number was checked by the gate and handed over as
+        # data["_peer"]; it is never worked out again here. Without it only a
+        # group of a legacy ("off") session that does not ignore groups may
+        # pass (the gate decided that too).
         remote_jid_raw = key_data.get('remoteJid')
-        
-        # Если это группа, всегда берем remoteJid, так как remoteJidAlt может быть пустым
-        if remote_jid_raw and "g.us" in remote_jid_raw:
+        peer = data.get("_peer")
+        if peer:
+            remote_user = f"{peer}@s.whatsapp.net"
+        elif session.filter_mode == Session.FILTER_OFF and isinstance(remote_jid_raw, str) and remote_jid_raw.endswith("@g.us"):
             remote_user = remote_jid_raw
-        # Для личных чатов используем логику addressingMode
-        elif addressingMode == "lid":
-            remote_user = key_data.get('remoteJidAlt')
         else:
-            remote_user = remote_jid_raw
+            return "no checked peer"
 
-        if not remote_user:
-             # Fallback если вдруг remoteJidAlt пустой при lid (хотя не должно быть в личке)
-             remote_user = remote_jid_raw
+        # Checked again right before anything is fetched or delivered: the
+        # mode or the list may have changed since the gate let it through.
+        if session.filter_mode != Session.FILTER_OFF:
+            from .whitelist import session_allowed_map
+
+            if session.filter_mode != Session.FILTER_ON:
+                return "filter not on"
+            if peer not in session_allowed_map(session):
+                return "no longer allowed"
 
         pushName = data.get("pushName")
         if pushName:
@@ -501,10 +506,20 @@ def _media_from_evolution(server, sessionid, headers, key_data, message):
         return None, None
 
 
-@shared_task(queue='waweb', ignore_result=True)
+@shared_task(
+    queue='waweb',
+    ignore_result=True,
+    autoretry_for=(OperationalError, InterfaceError),
+    retry_backoff=5,
+    retry_backoff_max=300,
+    retry_jitter=True,
+    max_retries=8,
+)
 def store_history(session_pk, items):
     """Allowed history messages from the gate (slim, see gate.history_item).
-    Queued with argsrepr="(redacted)"."""
+    Queued with argsrepr="(redacted)". A database hiccup is retried with a
+    backoff (the webhook was already answered 200); a retry is harmless:
+    every message is stored by its unique key (get_or_create)."""
     from . import history
 
     created = history.store(session_pk, items)
@@ -534,9 +549,25 @@ def run_schedule():
             whitelist.refresh(session)
         except Exception as exc:
             logger.error("waweb: refresh failed for session %s (%s)", session.pk, type(exc).__name__)
+        try:
+            whitelist.alert_if_stale(session)
+        except Exception as exc:
+            logger.error("waweb: stale list check failed for session %s (%s)", session.pk, type(exc).__name__)
         if session.filter_mode == Session.FILTER_ON:
             history.sync(session.pk)
     try:
         check_stale_connections()
     except Exception as exc:
         logger.error("waweb: stale connection check failed (%s)", type(exc).__name__)
+
+
+@shared_task(queue='waweb', ignore_result=True)
+def refresh_allowed(session_pk):
+    """Rebuild one session's list now (queued by Session.save() when the scope
+    of the list changed)."""
+    from . import whitelist
+
+    session = Session.objects.filter(pk=session_pk).select_related("app_instance", "line").first()
+    if session is None or session.filter_mode == Session.FILTER_OFF:
+        return "skipped"
+    return whitelist.refresh(session)

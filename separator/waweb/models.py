@@ -70,9 +70,65 @@ class Session(models.Model):
     )
     status_changed_at = models.DateTimeField(null=True, blank=True)
     disconnect_alerted = models.BooleanField(default=False)
+    # Bumped with every published (or cleared) list of allowed numbers: the
+    # in-memory copies of the list (whitelist.allowed_map) are keyed by it.
+    allowed_version = models.PositiveIntegerField(default=0)
+    # The "list too old" alert was sent for the current episode.
+    allowed_stale_alerted = models.BooleanField(default=False)
+
+    # Changing the scope of the list changes who may pass: the list is cleared
+    # at once and rebuilt from Bitrix (save()). The scope is the responsibles
+    # and the app instance; the line only while there is no app instance (the
+    # list is then read through the line's portal). Connecting the line of a
+    # session that has its app instance does not touch the list.
+    ALLOWED_SCOPE_FIELDS = ("allowed_responsible_ids", "app_instance_id", "line_id")
+
+    @staticmethod
+    def scope_of(responsible_ids, app_instance_id, line_id):
+        return (responsible_ids or "", app_instance_id, None if app_instance_id else line_id)
+
+    def allowed_scope(self):
+        return self.scope_of(self.allowed_responsible_ids, self.app_instance_id, self.line_id)
 
     def __str__(self):
         return f"Session: {self.session}, Phone: {self.phone or 'Not connected'}"
+
+    def save(self, *args, **kwargs):
+        update_fields = kwargs.get("update_fields")
+        scope_changed = False
+        if self.pk and (
+            update_fields is None
+            or {name.removesuffix("_id") for name in self.ALLOWED_SCOPE_FIELDS} & {
+                name.removesuffix("_id") for name in update_fields
+            }
+        ):
+            old = Session.objects.filter(pk=self.pk).values(*self.ALLOWED_SCOPE_FIELDS).first()
+            if old is not None:
+                scope_changed = self.scope_of(*(old[name] for name in self.ALLOWED_SCOPE_FIELDS)) != self.allowed_scope()
+        if scope_changed:
+            self.allowed_refreshed_at = None
+            self.allowed_version = (self.allowed_version or 0) + 1
+            if update_fields is not None:
+                kwargs["update_fields"] = list(update_fields) + ["allowed_refreshed_at", "allowed_version"]
+        super().save(*args, **kwargs)
+        if scope_changed:
+            AllowedPhone.objects.filter(session=self).delete()
+            self._queue_refresh()
+
+    def _queue_refresh(self):
+        from django.db import transaction
+
+        pk = self.pk
+
+        def publish():
+            try:
+                from .tasks import refresh_allowed
+
+                refresh_allowed.apply_async(args=[pk], argsrepr="(redacted)", kwargsrepr="{}")
+            except Exception:
+                pass  # run_schedule refreshes within 5 minutes anyway
+
+        transaction.on_commit(publish)
 
     def responsible_ids(self):
         """allowed_responsible_ids as a list of ints (junk is skipped)."""
@@ -129,6 +185,9 @@ class HistoryMessage(models.Model):
 class HistoryComment(models.Model):
     """The one timeline comment of a deal that carries the history."""
 
+    # Our comment could not be searched for completely (page limit): no add,
+    # one alert.
+
     session = models.ForeignKey(Session, on_delete=models.CASCADE, related_name="history_comments")
     deal_id = models.PositiveBigIntegerField()
     comment_id = models.PositiveBigIntegerField(null=True, blank=True)
@@ -136,6 +195,7 @@ class HistoryComment(models.Model):
     last_message_id = models.PositiveBigIntegerField(default=0)
     b24_user_id = models.PositiveBigIntegerField(null=True, blank=True)
     add_attempted_at = models.DateTimeField(null=True, blank=True)
+    search_alerted = models.BooleanField(default=False)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:

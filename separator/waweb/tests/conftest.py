@@ -27,9 +27,23 @@ def no_network(monkeypatch):
 def clean_cache():
     from django.core.cache import cache
 
+    from separator.waweb import whitelist
+
     cache.clear()
+    whitelist.clear_cache()
     yield
     cache.clear()
+    whitelist.clear_cache()
+
+
+def list_changed(session):
+    """After a test edits AllowedPhone rows by hand: what publish() does to the
+    readers (a new version, the in-memory copies dropped)."""
+    from separator.waweb import whitelist
+
+    Session.objects.filter(pk=session.pk).update(allowed_version=session.allowed_version + 1)
+    session.allowed_version += 1
+    whitelist.clear_cache()
 
 
 class FakePipeline:
@@ -101,7 +115,7 @@ def queued(monkeypatch):
     def no_delay(*args, **kwargs):
         raise AssertionError("delay() used: arguments would not be redacted")
 
-    for name in ("event_processor", "store_history", "sync_history"):
+    for name in ("event_processor", "store_history", "sync_history", "refresh_allowed"):
         task = getattr(tasks, name)
         monkeypatch.setattr(task, "apply_async", recorder(name))
         monkeypatch.setattr(task, "delay", no_delay)
@@ -126,6 +140,9 @@ def portal(db):
 
 @pytest.fixture()
 def session(server, portal):
+    from django.utils import timezone
+
+    now = timezone.now()
     session = Session.objects.create(
         server=server,
         phone=OWN,
@@ -134,10 +151,20 @@ def session(server, portal):
         allowed_responsible_ids="31,39",
         app_instance=portal["app_instance"],
         line=portal["line"],
+        allowed_refreshed_at=now,
+        allowed_version=1,
     )
-    AllowedPhone.objects.create(session=session, phone=ALLOWED, contact_id=501, deal_id=9001, refreshed_at="2026-11-30T10:00:00Z")
-    AllowedPhone.objects.create(session=session, phone=ALLOWED_2, contact_id=502, deal_id=9002, refreshed_at="2026-11-30T10:00:00Z")
+    AllowedPhone.objects.create(session=session, phone=ALLOWED, contact_id=501, deal_id=9001, refreshed_at=now)
+    AllowedPhone.objects.create(session=session, phone=ALLOWED_2, contact_id=502, deal_id=9002, refreshed_at=now)
     return session
+
+
+@pytest.fixture()
+def from_evolution(monkeypatch):
+    """The test client (REMOTE_ADDR 127.0.0.1) is the evolution container."""
+    import socket
+
+    monkeypatch.setattr(socket, "gethostbyname", lambda name: "127.0.0.1" if name == "evolution" else "10.9.9.9")
 
 
 def jid(number, server="s.whatsapp.net"):

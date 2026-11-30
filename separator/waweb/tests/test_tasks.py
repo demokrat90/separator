@@ -70,6 +70,14 @@ def alerts_sent(monkeypatch):
     return sent
 
 
+def passed(event, queued):
+    """The event as the gate queues it (with the checked data["_peer"])."""
+    from separator.waweb import gate
+
+    assert gate.handle(event) == gate.QUEUED
+    return queued[-1]["args"][0]
+
+
 def media_event(session, msg_type, body, inline=None):
     event = upsert(session, jid(ALLOWED))
     event["data"]["messageType"] = msg_type
@@ -82,15 +90,15 @@ def media_event(session, msg_type, body, inline=None):
 # ------------------------------------------------------------------ messages
 
 
-def test_incoming_text_goes_to_the_open_line(session, evolution, to_bitrix):
-    tasks.event_processor(upsert(session, jid(ALLOWED)))
+def test_incoming_text_goes_to_the_open_line(session, evolution, to_bitrix, queued):
+    tasks.event_processor(passed(upsert(session, jid(ALLOWED)), queued))
     (args, kwargs), = to_bitrix["sent"]
     assert args[1] == ALLOWED
     assert args[2] == SECRET_TEXT
     assert [call["url"].rsplit("/", 2)[-2] for call in evolution["calls"]] == ["fetchProfilePictureUrl"]
 
 
-def test_media_from_the_event_needs_no_evolution_download(session, evolution, to_bitrix):
+def test_media_from_the_event_needs_no_evolution_download(session, evolution, to_bitrix, queued):
     content = b"%PDF-1.4 test"
     event = media_event(
         session,
@@ -98,25 +106,25 @@ def test_media_from_the_event_needs_no_evolution_download(session, evolution, to
         {"fileName": "brochure.pdf", "mimetype": "application/pdf", "caption": "Brochure"},
         inline=base64.b64encode(content).decode(),
     )
-    tasks.event_processor(event)
+    tasks.event_processor(passed(event, queued))
     assert not any("getBase64FromMediaMessage" in call["url"] for call in evolution["calls"])
     assert to_bitrix["files"] == [(content, "brochure.pdf")]
     (args, kwargs), = to_bitrix["sent"]
     assert kwargs["attachments"][0]["name"] == "brochure.pdf"
 
 
-def test_media_name_without_file_name(session, evolution, to_bitrix):
+def test_media_name_without_file_name(session, evolution, to_bitrix, queued):
     event = media_event(session, "imageMessage", {"mimetype": "image/jpeg"}, inline=base64.b64encode(b"jpg").decode())
-    tasks.event_processor(event)
+    tasks.event_processor(passed(event, queued))
     assert to_bitrix["files"][0][1] == "3EB0TESTMSG1.jpg"
 
 
-def test_media_fallback_sends_the_whole_message(session, evolution, to_bitrix):
+def test_media_fallback_sends_the_whole_message(session, evolution, to_bitrix, queued):
     evolution["answers"]["getBase64FromMediaMessage"] = FakeResponse(
         201, {"base64": base64.b64encode(b"voice").decode(), "fileName": "3EB0TESTMSG1.oga"}
     )
     event = media_event(session, "audioMessage", {"mimetype": "audio/ogg; codecs=opus", "ptt": True, "mediaKey": "k"})
-    tasks.event_processor(event)
+    tasks.event_processor(passed(event, queued))
     call = next(c for c in evolution["calls"] if "getBase64FromMediaMessage" in c["url"])
     # Evolution keeps no messages: it gets the key AND the content to download from.
     assert call["json"] == {
@@ -128,7 +136,7 @@ def test_media_fallback_sends_the_whole_message(session, evolution, to_bitrix):
     assert to_bitrix["files"] == [(b"voice", "3EB0TESTMSG1.oga")]
 
 
-def test_failure_carries_no_event_data(session, evolution, monkeypatch, caplog):
+def test_failure_carries_no_event_data(session, evolution, monkeypatch, caplog, queued):
     caplog.set_level(logging.DEBUG)
     from separator.bitrix import tasks as bitrix_tasks
 
@@ -137,7 +145,7 @@ def test_failure_carries_no_event_data(session, evolution, monkeypatch, caplog):
 
     monkeypatch.setattr(bitrix_tasks.send_messages, "delay", broken)
     with pytest.raises(tasks.WawebEventError) as error:
-        tasks.event_processor(upsert(session, jid(ALLOWED)))
+        tasks.event_processor(passed(upsert(session, jid(ALLOWED)), queued))
     assert SECRET_TEXT not in str(error.value)
     assert ALLOWED not in str(error.value)
     assert error.value.__cause__ is None and error.value.__suppress_context__
@@ -145,18 +153,79 @@ def test_failure_carries_no_event_data(session, evolution, monkeypatch, caplog):
     assert ALLOWED not in caplog.text
 
 
-def test_unknown_message_type_does_not_crash(session, evolution, to_bitrix):
+def test_unknown_message_type_does_not_crash(session, evolution, to_bitrix, queued):
     event = upsert(session, jid(ALLOWED))
     event["data"]["messageType"] = "stickerMessage"
     event["data"]["message"] = {"stickerMessage": {}}
-    assert tasks.event_processor(event) == "nothing to send"
+    assert tasks.event_processor(passed(event, queued)) == "nothing to send"
     assert to_bitrix["sent"] == []
 
 
 def test_tasks_keep_no_results():
-    for task in (tasks.event_processor, tasks.store_history, tasks.sync_history, tasks.run_schedule):
+    for task in (tasks.event_processor, tasks.store_history, tasks.sync_history, tasks.run_schedule, tasks.refresh_allowed):
         assert task.ignore_result is True
         assert task.queue == "waweb"
+
+
+def test_worker_takes_the_gate_number_only(session, evolution, to_bitrix):
+    # Without the checked number nothing is fetched or delivered.
+    event = upsert(session, "123456789012345@lid", remoteJidAlt=jid(ALLOWED), addressingMode="lid")
+    assert tasks.event_processor(event) == "no checked peer"
+    group = upsert(session, "120363000000000000@g.us", remoteJidAlt=jid(ALLOWED))
+    group["data"]["_peer"] = None
+    assert tasks.event_processor(group) == "no checked peer"
+    assert evolution["calls"] == [] and to_bitrix["sent"] == []
+
+
+def test_worker_delivers_to_the_checked_number(session, evolution, to_bitrix, queued):
+    # A LID chat: the gate's number (from remoteJidAlt), not the LID digits.
+    event = upsert(session, "123456789012345@lid", remoteJidAlt=jid(ALLOWED))
+    tasks.event_processor(passed(event, queued))
+    (args, kwargs), = to_bitrix["sent"]
+    assert args[1] == ALLOWED
+
+
+def test_worker_checks_mode_and_list_again(session, evolution, to_bitrix, queued):
+    from .conftest import list_changed
+
+    event = passed(upsert(session, jid(ALLOWED)), queued)
+    Session.objects.filter(pk=session.pk).update(filter_mode=Session.FILTER_DRY_RUN)
+    assert tasks.event_processor(event) == "filter not on"
+    Session.objects.filter(pk=session.pk).update(filter_mode=Session.FILTER_ON)
+    from separator.waweb.models import AllowedPhone
+
+    AllowedPhone.objects.filter(session=session, phone=ALLOWED).delete()
+    list_changed(session)
+    assert tasks.event_processor(event) == "no longer allowed"
+    # nothing fetched (avatar, media) and nothing delivered
+    assert evolution["calls"] == [] and to_bitrix["sent"] == []
+
+
+def test_event_apikey_is_never_taken_over(session, evolution, to_bitrix, queued):
+    session.apikey = "admin-key"
+    session.save()
+    event = upsert(session, jid(ALLOWED))
+    event["apikey"] = "from-the-event"
+    tasks.event_processor(event | {"data": dict(event["data"], _peer=ALLOWED)})
+    session.refresh_from_db()
+    assert session.apikey == "admin-key"
+
+
+def test_store_history_retries_database_hiccups():
+    from django.db import InterfaceError, OperationalError
+
+    assert set(tasks.store_history.autoretry_for) == {OperationalError, InterfaceError}
+    assert tasks.store_history.retry_backoff
+    assert tasks.store_history.max_retries >= 5
+
+
+def test_store_history_is_idempotent(session, queued):
+    from separator.waweb.models import HistoryMessage
+
+    batch = [{"id": "H1", "phone": ALLOWED, "from_me": False, "ts": 1764496800, "text": "x"}]
+    assert tasks.store_history(session.pk, batch) == 1
+    assert tasks.store_history(session.pk, batch) == 0  # a retry of the same batch
+    assert HistoryMessage.objects.count() == 1
 
 
 # -------------------------------------------------------------- connection
@@ -244,6 +313,7 @@ def test_run_schedule_writes_history_kept_in_dry_run_after_the_switch(session, m
 
     bitrix = FakeBitrix()
     monkeypatch.setattr(whitelist, "refresh", lambda s: None)
+    monkeypatch.setattr(whitelist, "alert_if_stale", lambda s: False)
     real_sync = history.sync
     monkeypatch.setattr(history, "sync", lambda pk: real_sync(pk, call_method=bitrix))
     session.filter_mode = Session.FILTER_DRY_RUN
@@ -264,6 +334,7 @@ def test_run_schedule(session, server, monkeypatch):
 
     refreshed, synced = [], []
     monkeypatch.setattr(whitelist, "refresh", lambda s: refreshed.append(s.pk))
+    monkeypatch.setattr(whitelist, "alert_if_stale", lambda s: False)
     monkeypatch.setattr(history, "sync", lambda pk: synced.append(pk))
     dry = Session.objects.create(server=server, filter_mode=Session.FILTER_DRY_RUN, allowed_responsible_ids="31")
     Session.objects.create(server=server, filter_mode=Session.FILTER_OFF)
@@ -327,6 +398,27 @@ def test_evolution_compose_override():
         "WEBHOOK_EVENTS_MESSAGES_UPSERT",
         "WEBHOOK_EVENTS_SEND_MESSAGE",
     ]
+
+
+def test_waweb_has_its_own_worker():
+    main = load("docker-compose.photon.yml")["services"]
+    override = load("docker-compose.photon-evolution.yml")["services"]
+    worker = override["worker-waweb"]
+    misc = main["worker-misc"]
+    assert worker["environment"]["CELERY_QUEUE"] == "waweb"
+    assert worker["environment"]["CELERY_CONCURRENCY"] == "1"
+    assert worker["mem_limit"] == "300m"
+    assert worker["container_name"] == "separator-worker-waweb"
+    # the same as worker-misc otherwise
+    same = {k: v for k, v in misc["environment"].items() if k != "CELERY_QUEUE"}
+    assert {k: v for k, v in worker["environment"].items() if k != "CELERY_QUEUE"} == same
+    for key in ("build", "image", "command", "env_file", "volumes", "networks", "depends_on", "restart", "extra_hosts"):
+        assert worker[key] == misc[key], key
+    # waweb leaves worker-misc in the override only
+    queues = override["worker-misc"]["environment"]["CELERY_QUEUE"].split(",")
+    assert "waweb" not in queues
+    assert set(queues) == set(misc["environment"]["CELERY_QUEUE"].split(",")) - {"waweb"}
+    assert set(override["worker-misc"]) == {"environment"}
 
 
 def test_override_matches_the_main_compose():

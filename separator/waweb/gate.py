@@ -7,11 +7,18 @@ by separator.waweb.whitelist) may go any further. Everything else is dropped
 right here: it never reaches Celery / Redis, the database or the logs.
 
 Rules:
-- connection.update always passes (session state, QR, alerts).
-- messages.upsert / send.message: the customer's number is taken from the key
-  (remoteJidAlt for a LID-addressed chat). Groups, statuses, broadcasts,
-  newsletters and a chat without a phone number (a bare LID) are always
-  dropped while the filter is on or in dry run.
+- connection.update passes for a known session only, rebuilt from the
+  checked fields (instance, event, state, wuid, statusReason): nothing else of
+  the body reaches Redis.
+- messages.upsert / send.message: the chat type is judged on the ORIGINAL
+  remoteJid: groups, statuses, broadcasts and newsletters are dropped; a
+  one-to-one chat gives the customer's number from remoteJid, or from
+  remoteJidAlt only when remoteJid is a LID (a bare LID without a phone is
+  dropped). The number checked here is handed to the worker as data["_peer"];
+  the worker never works it out again.
+- The allowed numbers are compared in memory (whitelist.allowed_map): a
+  customer number never goes into an SQL query here. A list older than
+  WAWEB_WHITELIST_MAX_AGE counts as empty.
 - messages.set (the history WhatsApp sends on linking): filtered message by
   message; only allowed ones are queued, slimmed to what the deal comment needs.
   This happens in "on" AND in "dry_run": the history comes only once, when the
@@ -19,7 +26,9 @@ Rules:
   written only once the session is "on", see history.sync).
 - Session.filter_mode: "on" queues allowed chats; "dry_run" queues no live
   message (only the counters move) but keeps the allowed history; "off" is the
-  old behaviour (everything but the history).
+  old behaviour for legacy sessions (not used for a broker's personal phone):
+  one-to-one chats, plus groups if the session's groups_ignore is off; never
+  statuses, broadcasts or newsletters; never the history.
 - Counters: Redis INCR per session, day, live/history and allowed/denied. No
   number and no text is ever logged or counted.
 - Nothing here calls Evolution or Bitrix: one indexed query per event.
@@ -77,28 +86,47 @@ def digits(value):
     return result
 
 
-def peer_number(key):
-    """The customer's number of a one-to-one chat from a message key, or None
-    (group, status, broadcast, newsletter, LID without a phone, junk).
+CHAT_DIRECT = "direct"
+CHAT_GROUP = "group"
+CHAT_OTHER = "other"  # status, broadcast, newsletter, junk
 
-    The same choice as event_processor: remoteJidAlt when the chat is
-    LID-addressed, else remoteJid."""
-    if not isinstance(key, dict):
-        return None
-    jid = key.get("remoteJid") or ""
+
+def chat_kind(key):
+    """The type of chat from the ORIGINAL remoteJid (before any substitution)."""
+    jid = key.get("remoteJid") if isinstance(key, dict) else None
+    if not isinstance(jid, str) or "@" not in jid:
+        return CHAT_OTHER
+    server = jid.rsplit("@", 1)[1]
+    if server == "g.us":
+        return CHAT_GROUP
+    if server in PHONE_SERVERS or server == "lid":
+        return CHAT_DIRECT
+    return CHAT_OTHER  # broadcast (status@broadcast too), newsletter, ...
+
+
+def _phone_of(jid):
     if not isinstance(jid, str):
         return None
-    if key.get("addressingMode") == "lid" or jid.endswith("@lid"):
-        alt = key.get("remoteJidAlt")
-        if isinstance(alt, str) and alt:
-            jid = alt
     user, _, server = jid.partition("@")
     if server not in PHONE_SERVERS:
         return None
     user = user.split(":", 1)[0]
-    if not PHONE_RE.fullmatch(user):
+    return user if PHONE_RE.fullmatch(user) else None
+
+
+def peer_number(key):
+    """The customer's number of a one-to-one chat from a message key, or None
+    (group, status, broadcast, newsletter, LID without a phone, junk).
+
+    remoteJid if it is a phone JID; remoteJidAlt only when remoteJid is a LID
+    (the same person's phone JID). Evolution 2.3.8 already puts the phone into
+    remoteJid of messages.upsert when it knows it."""
+    if chat_kind(key) != CHAT_DIRECT:
         return None
-    return user
+    jid = key.get("remoteJid")
+    if jid.endswith("@lid"):
+        return _phone_of(key.get("remoteJidAlt"))
+    return _phone_of(jid)
 
 
 # ----------------------------------------------------------------- counters
@@ -249,27 +277,23 @@ def history_item(raw, number):
     }
 
 
-def _history(session, event_data):
-    from .models import AllowedPhone
-
+def _history(session, event_data, allowed):
     data = event_data.get("data")
-    raws = [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
-    numbers = [peer_number(raw.get("key")) for raw in raws]
-    wanted = {number for number in numbers if number}
-    allowed = set()
-    if wanted:
-        allowed = set(
-            AllowedPhone.objects.filter(session_id=session["id"], phone__in=wanted).values_list("phone", flat=True)
-        )
+    raws = data if isinstance(data, list) else []
     items = []
     denied = 0
-    for raw, number in zip(raws, numbers):
-        if number and number in allowed:
-            item = history_item(raw, number)
-            if item is not None:
-                items.append(item)
-        else:
-            denied += 1
+    for raw in raws:
+        # One by one: a broken message is skipped, never the whole batch.
+        try:
+            number = peer_number(raw.get("key")) if isinstance(raw, dict) else None
+            if number and number in allowed:
+                item = history_item(raw, number)
+                if item is not None:
+                    items.append(item)
+                continue
+        except Exception as exc:
+            logger.warning("waweb gate: a history message skipped (%s)", type(exc).__name__)
+        denied += 1
     _count(session["session"], "history", True, len(items))
     _count(session["session"], "history", False, denied)
     if session["filter_mode"] not in HISTORY_MODES or not items:
@@ -299,44 +323,94 @@ def _session_row(instance):
         uuid.UUID(str(instance))
     except (TypeError, ValueError):
         return None
-    return Session.objects.filter(session=instance).values("id", "session", "filter_mode").first()
+    return (
+        Session.objects.filter(session=instance)
+        .values("id", "session", "filter_mode", "groups_ignore", "allowed_version", "allowed_refreshed_at")
+        .first()
+    )
+
+
+def _allowed(session):
+    from .whitelist import allowed_map
+
+    return allowed_map(session["id"], session["allowed_version"], session["allowed_refreshed_at"])
+
+
+STATE_RE = re.compile(r"[a-z]{1,20}")
+WUID_RE = re.compile(r"\d{7,15}@s\.whatsapp\.net")
+
+
+def _connection_event(session, event_data):
+    """connection.update rebuilt from the checked fields only."""
+    data = event_data.get("data") if isinstance(event_data.get("data"), dict) else {}
+    state = data.get("state")
+    if not isinstance(state, str) or not STATE_RE.fullmatch(state):
+        return None
+    slim = {"state": state}
+    wuid = data.get("wuid")
+    if isinstance(wuid, str) and WUID_RE.fullmatch(wuid):
+        slim["wuid"] = wuid
+    reason = data.get("statusReason")
+    if isinstance(reason, int) and not isinstance(reason, bool):
+        slim["statusReason"] = reason
+    return {"event": EVENT_CONNECTION, "instance": str(session["session"]), "data": slim}
 
 
 def handle(event_data):
     """Decide on one webhook event and queue it if it may pass. Returns one of
     QUEUED / DROPPED / COUNTED / IGNORED. Raises only on an internal failure
     (database down): the view then answers 503 and Evolution retries."""
-    from .models import AllowedPhone, Session
+    from .models import Session
 
     if not isinstance(event_data, dict):
         return IGNORED
     event = event_data.get("event")
-    if event == EVENT_CONNECTION:
-        _queue_event(event_data)
-        return QUEUED
-    if event not in LIVE_EVENTS and event != EVENT_HISTORY:
+    if event != EVENT_CONNECTION and event not in LIVE_EVENTS and event != EVENT_HISTORY:
         return IGNORED
     session = _session_row(event_data.get("instance"))
     if session is None:
         logger.warning("waweb gate: event for an unknown instance dropped")
         return DROPPED
+    if event == EVENT_CONNECTION:
+        slim = _connection_event(session, event_data)
+        if slim is None:
+            return DROPPED
+        _queue_event(slim)
+        return QUEUED
+
     mode = session["filter_mode"]
-    if mode == Session.FILTER_OFF:
-        if event == EVENT_HISTORY:
+    data = event_data.get("data")
+    if event == EVENT_HISTORY:
+        if mode == Session.FILTER_OFF:
             return IGNORED  # never handled by event_processor
+        return _history(session, event_data, _allowed(session))
+
+    if not isinstance(data, dict):
+        return DROPPED
+    key = data.get("key")
+    kind = chat_kind(key)
+    number = peer_number(key)
+    if mode == Session.FILTER_OFF:
+        # Legacy sessions only: the old behaviour, minus statuses / broadcasts
+        # / newsletters, and groups only when the session does not ignore them.
+        if kind == CHAT_GROUP and not session["groups_ignore"]:
+            data.pop("_peer", None)
+        elif number:
+            data["_peer"] = number
+        else:
+            return DROPPED
+        event_data.pop("apikey", None)
         _queue_event(event_data)
         return QUEUED
-    if event == EVENT_HISTORY:
-        return _history(session, event_data)
 
-    data = event_data.get("data")
-    number = peer_number(data.get("key") if isinstance(data, dict) else None)
-    allowed = bool(number) and AllowedPhone.objects.filter(session_id=session["id"], phone=number).exists()
+    allowed = bool(number) and number in _allowed(session)
     _count(session["session"], "live", allowed)
     if mode != Session.FILTER_ON:
         return COUNTED
     if not allowed:
         return DROPPED
+    data["_peer"] = number
+    event_data.pop("apikey", None)
     _strip_big_media(event_data)
     _queue_event(event_data)
     return QUEUED

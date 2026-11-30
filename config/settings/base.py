@@ -408,6 +408,9 @@ CELERY_BEAT_SCHEDULE = {
 # separator.waweb: create a lead in the vendor's Bitrix (estvita's funnel) when
 # a non-integrator links a number. Off in this fork.
 WAWEB_VENDOR_LEAD = env.bool("WAWEB_VENDOR_LEAD", default=False)
+# separator.waweb: how long the last list of allowed numbers stays valid while
+# Bitrix cannot be read (seconds); older = nobody passes.
+WAWEB_WHITELIST_MAX_AGE = env.int("WAWEB_WHITELIST_MAX_AGE", default=24 * 3600)
 # https://docs.celeryq.dev/en/stable/userguide/configuration.html#worker-send-task-events
 CELERY_WORKER_SEND_TASK_EVENTS = True
 # https://docs.celeryq.dev/en/stable/userguide/configuration.html#std-setting-task_send_sent_event

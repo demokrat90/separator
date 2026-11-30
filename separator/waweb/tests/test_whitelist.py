@@ -3,7 +3,7 @@ import logging
 import pytest
 
 from separator.waweb import whitelist
-from separator.waweb.models import AllowedPhone
+from separator.waweb.models import AllowedPhone, Session
 
 from .conftest import ALLOWED
 
@@ -119,16 +119,146 @@ def test_deleted_contact_is_skipped(session, bitrix):
     assert not AllowedPhone.objects.filter(session=session, phone="15550100006").exists()
 
 
-def test_empty_answer_does_not_wipe_a_list(session):
+def test_confirmed_empty_answer_empties_the_list(session):
+    # The responsibles have no deals any more: access is revoked.
     empty = FakeBitrix(deals={}, deal_contacts={}, contacts={})
-    assert whitelist.refresh(session, call_method=empty) == whitelist.KEPT
+    version = session.allowed_version
+    assert whitelist.refresh(session, call_method=empty) == whitelist.CLEARED
+    assert AllowedPhone.objects.filter(session=session).count() == 0
+    session.refresh_from_db()
+    assert session.allowed_version == version + 1
+    assert whitelist.session_allowed_map(session) == {}
+
+
+def test_no_responsibles_empties_the_list_without_bitrix(session, bitrix):
+    Session.objects.filter(pk=session.pk).update(allowed_responsible_ids=" , junk")
+    session.refresh_from_db()
+    assert whitelist.refresh(session, call_method=bitrix) == whitelist.CLEARED
+    assert bitrix.calls == []
+    assert AllowedPhone.objects.filter(session=session).count() == 0
+
+
+def test_batch_command_without_an_answer_is_a_failure(session, bitrix):
+    real = bitrix.__call__
+
+    def lossy(appinstance, method, params=None, timeout=None, b24_user_id=None):
+        answer = real(appinstance, method, params, timeout, b24_user_id)
+        if method == "batch":
+            result = answer["result"]["result"]
+            result.pop(next(iter(result)))  # one command silently missing
+        return answer
+
+    before = AllowedPhone.objects.filter(session=session).count()
+    assert whitelist.refresh(session, call_method=lossy) == whitelist.FAILED
+    assert AllowedPhone.objects.filter(session=session).count() == before
+
+
+@pytest.mark.parametrize("bad_next", ["2", 0, None, True, -5])
+def test_malformed_next_is_a_failure_not_the_end(session, bitrix, bad_next):
+    real = bitrix.__call__
+
+    def broken(appinstance, method, params=None, timeout=None, b24_user_id=None):
+        answer = real(appinstance, method, params, timeout, b24_user_id)
+        if method == "crm.deal.list":
+            answer["next"] = bad_next
+        return answer
+
+    assert whitelist.refresh(session, call_method=broken) == whitelist.FAILED
     assert AllowedPhone.objects.filter(session=session).count() == 2
 
 
-def test_no_responsibles_no_refresh(session, bitrix):
-    session.allowed_responsible_ids = " , junk"
-    assert whitelist.refresh(session, call_method=bitrix) == whitelist.SKIPPED
-    assert bitrix.calls == []
+def test_scope_change_during_the_export_drops_the_result(session, bitrix):
+    real = bitrix.__call__
+
+    def meanwhile(appinstance, method, params=None, timeout=None, b24_user_id=None):
+        if method == "batch" and not getattr(meanwhile, "done", False):
+            meanwhile.done = True
+            Session.objects.filter(pk=session.pk).update(allowed_responsible_ids="31")
+        return real(appinstance, method, params, timeout, b24_user_id)
+
+    assert whitelist.refresh(session, call_method=meanwhile) == whitelist.CHANGED
+    assert set(AllowedPhone.objects.filter(session=session).values_list("phone", flat=True)) == {ALLOWED, "15550100003"}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda s, portal: setattr(s, "allowed_responsible_ids", "31"),
+        lambda s, portal: setattr(s, "app_instance", None),
+    ],
+)
+def test_scope_change_clears_the_list_at_once(session, portal, queued, change, django_capture_on_commit_callbacks):
+    version = session.allowed_version
+    change(session, portal)
+    with django_capture_on_commit_callbacks(execute=True):
+        session.save()
+    assert AllowedPhone.objects.filter(session=session).count() == 0
+    session.refresh_from_db()
+    assert session.allowed_refreshed_at is None
+    assert session.allowed_version == version + 1
+    assert whitelist.session_allowed_map(session) == {}
+    call, = queued
+    assert call["task"] == "refresh_allowed" and call["args"] == [session.pk]
+
+
+def test_line_counts_only_without_an_app_instance(session, portal, queued, django_capture_on_commit_callbacks):
+    from separator.bitrix.models import Line
+
+    other = Line.objects.create(line_id="10", connector=portal["line"].connector, portal=portal["portal"])
+    with django_capture_on_commit_callbacks(execute=True):
+        # connect_line after the link: the app instance is already set
+        session.line = other
+        session.save()
+    assert AllowedPhone.objects.filter(session=session).count() == 2
+    assert queued == []
+    Session.objects.filter(pk=session.pk).update(app_instance=None)
+    session.refresh_from_db()
+    with django_capture_on_commit_callbacks(execute=True):
+        session.line = portal["line"]
+        session.save()
+    assert AllowedPhone.objects.filter(session=session).count() == 0
+    assert [call["task"] for call in queued] == ["refresh_allowed"]
+
+
+def test_other_saves_keep_the_list(session, queued, django_capture_on_commit_callbacks):
+    with django_capture_on_commit_callbacks(execute=True):
+        session.status = "close"
+        session.save()
+        session.filter_mode = Session.FILTER_DRY_RUN
+        session.save(update_fields=["filter_mode"])
+        session.allowed_responsible_ids = "39, 31"  # update_fields without it: not saved, not checked
+        session.save(update_fields=["status"])
+    assert AllowedPhone.objects.filter(session=session).count() == 2
+    assert queued == []
+
+
+def test_old_list_counts_as_empty(session, settings):
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    settings.WAWEB_WHITELIST_MAX_AGE = 600
+    assert ALLOWED in whitelist.session_allowed_map(session)
+    later = timezone.now() + timedelta(seconds=601)
+    assert whitelist.session_allowed_map(session, now=later) == {}
+
+
+def test_stale_alert_once_per_episode(session, bitrix, monkeypatch):
+    from separator.waq import alerts
+
+    sent = []
+    monkeypatch.setattr(alerts, "send_alert", lambda text: sent.append(text) or True)
+    assert whitelist.alert_if_stale(session) is False  # fresh
+    Session.objects.filter(pk=session.pk).update(allowed_refreshed_at=None)
+    session.refresh_from_db()
+    assert whitelist.alert_if_stale(session) is True
+    session.refresh_from_db()
+    assert whitelist.alert_if_stale(session) is False
+    assert sent == [whitelist.STALE_ALERT]
+    # a successful refresh ends the episode
+    whitelist.refresh(session, call_method=bitrix)
+    session.refresh_from_db()
+    assert not session.allowed_stale_alerted
 
 
 def test_responsible_ids_parsing(session):

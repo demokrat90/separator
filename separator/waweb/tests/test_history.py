@@ -7,7 +7,7 @@ import pytest
 from separator.waweb import history
 from separator.waweb.models import AllowedPhone, HistoryComment, HistoryMessage, Session
 
-from .conftest import ALLOWED, ALLOWED_2, SECRET_TEXT, STRANGER
+from .conftest import ALLOWED, ALLOWED_2, SECRET_TEXT, STRANGER, list_changed
 
 pytestmark = pytest.mark.django_db
 
@@ -197,14 +197,83 @@ def test_failed_search_adds_nothing(session, bitrix):
     assert "crm.timeline.comment.add" not in bitrix.calls
 
 
-def test_history_stays_in_its_deal_when_a_newer_deal_appears(session, bitrix):
-    history.store(session.pk, [item()])
+def test_history_follows_the_current_deal_and_leaves_the_old_comment(session, bitrix):
+    history.store(session.pk, [item(text="Early")])
+    history.sync(session.pk, call_method=bitrix, now=quiet_now())
+    (old_id, (old_deal, old_text)), = bitrix.comments.items()
+    assert old_deal == 9001
+
+    # a newer deal of the number appears in the list
     AllowedPhone.objects.filter(session=session, phone=ALLOWED).update(deal_id=9500)
-    history.store(session.pk, [item(msg_id="H2", ts=TS + 60)])
-    assert set(HistoryMessage.objects.values_list("deal_id", flat=True)) == {9001}
+    list_changed(session)
+    history.store(session.pk, [item(msg_id="H2", ts=TS + 60, text="Later")])
+    assert history.sync(session.pk, call_method=bitrix, now=quiet_now()) == {history.ADDED: 1}
+    assert bitrix.comments[old_id] == (9001, old_text)  # untouched
+    new_deal, new_text = next(v for k, v in bitrix.comments.items() if k != old_id)
+    assert new_deal == 9500
+    assert "Early" in new_text and "Later" in new_text
+
+
+def test_number_removed_from_the_list_is_not_written(session, bitrix):
+    history.store(session.pk, [item(), item(msg_id="H3", phone=ALLOWED_2)])
+    AllowedPhone.objects.filter(session=session, phone=ALLOWED).delete()
+    list_changed(session)
+    assert history.sync(session.pk, call_method=bitrix, now=quiet_now()) == {history.ADDED: 1}
+    (deal, _text), = bitrix.comments.values()
+    assert deal == 9002
 
 
 def test_number_no_longer_allowed_is_not_stored_even_with_earlier_history(session):
     history.store(session.pk, [item()])
     AllowedPhone.objects.filter(session=session, phone=ALLOWED).delete()
+    list_changed(session)
     assert history.store(session.pk, [item(msg_id="H2", ts=TS + 60)]) == 0
+
+
+def test_stale_list_writes_nothing(session, bitrix):
+    history.store(session.pk, [item()])
+    Session.objects.filter(pk=session.pk).update(allowed_refreshed_at=None)
+    assert history.sync(session.pk, call_method=bitrix, now=quiet_now()) == {}
+    assert bitrix.calls == []
+
+
+def test_search_beyond_the_page_limit_is_unknown_no_add_one_alert(session, bitrix, monkeypatch):
+    from separator.waq import alerts
+
+    sent = []
+    monkeypatch.setattr(alerts, "send_alert", lambda text: sent.append(text) or True)
+    monkeypatch.setattr(history, "MAX_LIST_PAGES", 2)
+
+    def endless(appinstance, method, params=None, timeout=None, b24_user_id=None):
+        bitrix.calls.append(method)
+        if method == "crm.timeline.comment.list":
+            return {"result": [{"ID": "1", "COMMENT": "Manager note"}], "next": params["start"] + 50}
+        raise AssertionError(method)
+
+    history.store(session.pk, [item()])
+    assert history.sync(session.pk, call_method=endless, now=quiet_now()) == {history.UNKNOWN: 1}
+    assert history.sync(session.pk, call_method=endless, now=quiet_now()) == {history.UNKNOWN: 1}
+    assert "crm.timeline.comment.add" not in bitrix.calls
+    assert len(sent) == 1
+    assert "9001" in sent[0] and ALLOWED not in sent[0]
+
+
+def test_malformed_next_is_a_failure_not_the_end(session, bitrix):
+    def broken(appinstance, method, params=None, timeout=None, b24_user_id=None):
+        bitrix.calls.append(method)
+        return {"result": [], "next": "50"}
+
+    history.store(session.pk, [item()])
+    assert history.sync(session.pk, call_method=broken, now=quiet_now()) == {history.RETRY: 1}
+    assert "crm.timeline.comment.add" not in bitrix.calls
+
+
+def test_add_is_reserved_atomically(session):
+    comment = HistoryComment.objects.create(session=session, deal_id=9001)
+    now = quiet_now()
+    first = HistoryComment.objects.get(pk=comment.pk)
+    second = HistoryComment.objects.get(pk=comment.pk)  # a parallel worker's copy
+    assert history._reserve_add(first, now) is True
+    assert history._reserve_add(second, now) is False
+    later = now + timedelta(seconds=history.ADD_SETTLE_SECONDS + 1)
+    assert history._reserve_add(second, later) is True
