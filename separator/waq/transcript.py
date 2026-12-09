@@ -70,6 +70,7 @@ OUT_LABELS = {
     WaqMessage.KIND_TEMPLATE: "Бот → клиенту, шаблон",
     WaqMessage.KIND_REPLY: "Бот → клиенту",
     WaqMessage.KIND_CLARIFY: "Бот → клиенту, переспрос",
+    WaqMessage.KIND_DIALOGUE: "Бот → клиенту, прогрев",
 }
 IN_TYPES = {
     "text": "",

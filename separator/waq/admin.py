@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from .models import WaqEvent, WaqFlow, WaqLead, WaqMessage, WaqPhone, WaqSettings
+from .models import WaqDialogue, WaqEvent, WaqFlow, WaqLead, WaqMediaCache, WaqMessage, WaqPhone, WaqSettings
 
 
 @admin.register(WaqSettings)
@@ -64,8 +64,16 @@ class WaqSettingsAdmin(admin.ModelAdmin):
 
 @admin.register(WaqFlow)
 class WaqFlowAdmin(admin.ModelAdmin):
-    list_display = ("campaign_id", "name", "enabled", "responsible_user_id", "qualified_stage_id", "test_phones")
-    list_filter = ("enabled",)
+    list_display = (
+        "campaign_id",
+        "name",
+        "enabled",
+        "warmup_enabled",
+        "responsible_user_id",
+        "qualified_stage_id",
+        "test_phones",
+    )
+    list_filter = ("enabled", "warmup_enabled")
     search_fields = ("campaign_id", "name")
     fieldsets = (
         (None, {"fields": ("campaign_id", "name", "enabled", "test_phones")}),
@@ -88,6 +96,33 @@ class WaqFlowAdmin(admin.ModelAdmin):
         (
             "Notifications",
             {"fields": ("notify_bitrix_user_id", "notify_telegram", "notify_telegram_chat_id", "trace_until")},
+        ),
+        (
+            # The script and the stock are JSON; WaqFlow.clean() refuses an
+            # invalid one (scenario.validate / homes.validate_stock).
+            "Warmup after Yes (сценарий прогрева)",
+            {
+                "classes": ("collapse",),
+                "fields": (
+                    "warmup_enabled",
+                    "warmup_script",
+                    "warmup_homes",
+                    "warmup_prices_max_age_days",
+                    "warmup_llm_enabled",
+                    "warmup_facts",
+                    "warmup_banned",
+                    "warmup_disclosure",
+                    "warmup_call_flow_id",
+                    "warmup_call_flow_mode",
+                    "warmup_call_flow_screen",
+                    "warmup_booked_stage_id",
+                    "warmup_booked_responsible_id",
+                    "warmup_operator_ignore_ids",
+                    "warmup_nudge_after_min",
+                    "warmup_nudge_before_min",
+                    "warmup_dialogue_days",
+                ),
+            },
         ),
     )
 
@@ -166,3 +201,27 @@ class WaqMessageAdmin(admin.ModelAdmin):
     @admin.display(description="text")
     def short_text(self, obj):
         return (obj.text or "")[:80]
+
+
+@admin.register(WaqDialogue)
+class WaqDialogueAdmin(admin.ModelAdmin):
+    """Warmup dialogues: the state may be changed by hand (e.g. to stop the bot
+    in one chat); the rest is read only."""
+
+    list_display = ("deal_id", "state", "phone", "flow", "started_at", "last_inbound_at", "inbound_count", "llm_answers")
+    list_filter = ("state",)
+    search_fields = ("deal_id", "phone")
+    raw_id_fields = ("lead", "flow")
+    ordering = ("-started_at",)
+
+    def get_readonly_fields(self, request, obj=None):
+        return [field.name for field in self.model._meta.fields if field.name != "state"]
+
+    def has_add_permission(self, request):
+        return False
+
+
+@admin.register(WaqMediaCache)
+class WaqMediaCacheAdmin(admin.ModelAdmin):
+    list_display = ("url", "phone_id", "media_id", "uploaded_at")
+    search_fields = ("url",)

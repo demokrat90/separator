@@ -1,0 +1,507 @@
+{
+  "price_date": "2026-12-07",
+  "source_commit": "d1309df6",
+  "base_url": "https://muriya.photon.estate",
+  "homes": [
+    {
+      "id": "salalah-01",
+      "card_id": "01",
+      "community": "hawana-salalah",
+      "project": "Lubana Island",
+      "title": "One-bedroom lagoon chalet",
+      "type": "chalet",
+      "bedrooms": [
+        1,
+        1
+      ],
+      "keys_months": 36,
+      "area": "67 m²",
+      "garden": "Terrace 7.9 × 2.8 m",
+      "usd": 245466,
+      "omr": 94410,
+      "price_from": true,
+      "available": true,
+      "available_count": 4,
+      "variants": [
+        {
+          "label": null,
+          "count": 2,
+          "usd": 245466,
+          "omr": 94410
+        },
+        {
+          "label": null,
+          "count": 2,
+          "usd": 248758,
+          "omr": 95676
+        }
+      ],
+      "card_image": "https://muriya.photon.estate/muriya-assets/salalah/card-01.webp",
+      "plan_image": "https://muriya.photon.estate/muriya-assets/salalah/plan-01.webp",
+      "pdf": null
+    },
+    {
+      "id": "salalah-10",
+      "card_id": "10",
+      "community": "hawana-salalah",
+      "project": "Lubana Island",
+      "title": "One-bedroom twin villa",
+      "type": "twin villa",
+      "bedrooms": [
+        1,
+        1
+      ],
+      "keys_months": 36,
+      "area": "70 m²",
+      "garden": "183–197 m² garden",
+      "usd": 294862,
+      "omr": 113408,
+      "price_from": true,
+      "available": true,
+      "available_count": 8,
+      "variants": [
+        {
+          "label": "190 m² garden",
+          "count": 1,
+          "usd": 294862,
+          "omr": 113408
+        },
+        {
+          "label": "196 m² garden",
+          "count": 1,
+          "usd": 296565,
+          "omr": 114064
+        },
+        {
+          "label": "189 m² garden",
+          "count": 1,
+          "usd": 297073,
+          "omr": 114259
+        },
+        {
+          "label": "184 m² garden",
+          "count": 2,
+          "usd": 298124,
+          "omr": 114663
+        },
+        {
+          "label": "197 m² garden",
+          "count": 1,
+          "usd": 299366,
+          "omr": 115141
+        },
+        {
+          "label": "183 m² garden",
+          "count": 1,
+          "usd": 302801,
+          "omr": 116462
+        },
+        {
+          "label": "186 m² garden",
+          "count": 1,
+          "usd": 303682,
+          "omr": 116801
+        }
+      ],
+      "card_image": "https://muriya.photon.estate/muriya-assets/salalah/card-10.webp",
+      "plan_image": "https://muriya.photon.estate/muriya-assets/salalah/plan-10.webp",
+      "pdf": null
+    },
+    {
+      "id": "salalah-02",
+      "card_id": "02",
+      "community": "hawana-salalah",
+      "project": "Amazi",
+      "title": "One-bedroom chalet with study",
+      "type": "chalet",
+      "bedrooms": [
+        1,
+        1
+      ],
+      "keys_months": 36,
+      "area": "79 m²",
+      "garden": "",
+      "usd": 299996,
+      "omr": 115383,
+      "price_from": false,
+      "available": true,
+      "available_count": 4,
+      "card_image": "https://muriya.photon.estate/muriya-assets/salalah/card-02.webp",
+      "plan_image": "https://muriya.photon.estate/muriya-assets/salalah/plan-02.webp",
+      "pdf": null
+    },
+    {
+      "id": "salalah-03",
+      "card_id": "03",
+      "community": "hawana-salalah",
+      "project": "Lubana Island",
+      "title": "Two-bedroom garden chalet",
+      "type": "chalet",
+      "bedrooms": [
+        2,
+        2
+      ],
+      "keys_months": null,
+      "area": "86 m²",
+      "garden": "180 m² garden",
+      "usd": null,
+      "omr": null,
+      "price_from": false,
+      "available": false,
+      "available_count": null,
+      "card_image": "https://muriya.photon.estate/muriya-assets/salalah/card-03.webp",
+      "plan_image": "https://muriya.photon.estate/muriya-assets/salalah/plan-03.webp",
+      "pdf": null
+    },
+    {
+      "id": "salalah-04",
+      "card_id": "04",
+      "community": "hawana-salalah",
+      "project": "Lubana Island",
+      "title": "Two-bedroom chalet with roof deck",
+      "type": "chalet",
+      "bedrooms": [
+        2,
+        2
+      ],
+      "keys_months": 36,
+      "area": "89.5 m²",
+      "garden": "61.7 m² roof deck",
+      "usd": 359172,
+      "omr": 138143,
+      "price_from": true,
+      "available": true,
+      "available_count": 2,
+      "variants": [
+        {
+          "label": null,
+          "count": 1,
+          "usd": 359172,
+          "omr": 138143
+        },
+        {
+          "label": null,
+          "count": 1,
+          "usd": 366501,
+          "omr": 140962
+        }
+      ],
+      "card_image": "https://muriya.photon.estate/muriya-assets/salalah/card-04.webp",
+      "plan_image": "https://muriya.photon.estate/muriya-assets/salalah/plan-04.webp",
+      "pdf": null
+    },
+    {
+      "id": "salalah-s1",
+      "card_id": "s1",
+      "community": "hawana-salalah",
+      "project": "Lubana Island",
+      "title": "Two-bedroom villa with study",
+      "type": "villa",
+      "bedrooms": [
+        2,
+        2
+      ],
+      "keys_months": null,
+      "area": "110 m²",
+      "garden": "424–502 m² garden",
+      "usd": null,
+      "omr": null,
+      "price_from": false,
+      "available": false,
+      "available_count": null,
+      "card_image": "https://muriya.photon.estate/muriya-assets/salalah/card-s1.webp",
+      "plan_image": "https://muriya.photon.estate/muriya-assets/salalah/plan-s1.webp",
+      "pdf": null
+    },
+    {
+      "id": "salalah-05",
+      "card_id": "05",
+      "community": "hawana-salalah",
+      "project": "Amazi",
+      "title": "Two-bedroom twin villa",
+      "type": "twin villa",
+      "bedrooms": [
+        2,
+        2
+      ],
+      "keys_months": null,
+      "area": "110 m²",
+      "garden": "460 m² garden",
+      "usd": null,
+      "omr": null,
+      "price_from": false,
+      "available": false,
+      "available_count": null,
+      "card_image": "https://muriya.photon.estate/muriya-assets/salalah/card-05.webp",
+      "plan_image": "https://muriya.photon.estate/muriya-assets/salalah/plan-05.webp",
+      "pdf": null
+    },
+    {
+      "id": "salalah-s3",
+      "card_id": "s3",
+      "community": "hawana-salalah",
+      "project": "Amazi",
+      "title": "Two-bedroom twin villa, 133 m²",
+      "type": "twin villa",
+      "bedrooms": [
+        2,
+        2
+      ],
+      "keys_months": null,
+      "area": "133 m²",
+      "garden": "398 m² garden",
+      "usd": null,
+      "omr": null,
+      "price_from": false,
+      "available": false,
+      "available_count": null,
+      "card_image": "https://muriya.photon.estate/muriya-assets/salalah/card-s3.webp",
+      "plan_image": "https://muriya.photon.estate/muriya-assets/salalah/plan-s3.webp",
+      "pdf": null
+    },
+    {
+      "id": "salalah-06",
+      "card_id": "06",
+      "community": "hawana-salalah",
+      "project": "Lubana Island",
+      "title": "Three-bedroom villa, single storey",
+      "type": "villa",
+      "bedrooms": [
+        3,
+        3
+      ],
+      "keys_months": 36,
+      "area": "145 m²",
+      "garden": "425–433 m² garden",
+      "usd": 605652,
+      "omr": 232943,
+      "price_from": true,
+      "available": true,
+      "available_count": 2,
+      "variants": [
+        {
+          "label": "433 m² garden",
+          "count": 1,
+          "usd": 605652,
+          "omr": 232943
+        },
+        {
+          "label": "425 m² garden",
+          "count": 1,
+          "usd": 625443,
+          "omr": 240555
+        }
+      ],
+      "card_image": "https://muriya.photon.estate/muriya-assets/salalah/card-06.webp",
+      "plan_image": "https://muriya.photon.estate/muriya-assets/salalah/plan-06.webp",
+      "pdf": null
+    },
+    {
+      "id": "salalah-s2",
+      "card_id": "s2",
+      "community": "hawana-salalah",
+      "project": "Amazi",
+      "title": "Three-bedroom villa with maid's room",
+      "type": "villa",
+      "bedrooms": [
+        3,
+        3
+      ],
+      "keys_months": null,
+      "area": "181 m²",
+      "garden": "550 m² garden",
+      "usd": null,
+      "omr": null,
+      "price_from": false,
+      "available": false,
+      "available_count": null,
+      "card_image": "https://muriya.photon.estate/muriya-assets/salalah/card-s2.webp",
+      "plan_image": "https://muriya.photon.estate/muriya-assets/salalah/plan-s2.webp",
+      "pdf": null
+    },
+    {
+      "id": "salalah-07",
+      "card_id": "07",
+      "community": "hawana-salalah",
+      "project": "Lubana Island",
+      "title": "Three-bedroom villa with lagoon balcony",
+      "type": "villa",
+      "bedrooms": [
+        3,
+        3
+      ],
+      "keys_months": null,
+      "area": "170 m²",
+      "garden": "454 m² garden",
+      "usd": null,
+      "omr": null,
+      "price_from": false,
+      "available": false,
+      "available_count": null,
+      "card_image": "https://muriya.photon.estate/muriya-assets/salalah/card-07.webp",
+      "plan_image": "https://muriya.photon.estate/muriya-assets/salalah/plan-07.webp",
+      "pdf": null
+    },
+    {
+      "id": "salalah-08",
+      "card_id": "08",
+      "community": "hawana-salalah",
+      "project": "Lubana Island",
+      "title": "Four-bedroom villa with study",
+      "type": "villa",
+      "bedrooms": [
+        4,
+        4
+      ],
+      "keys_months": 36,
+      "area": "250 m²",
+      "garden": "732 m² garden",
+      "usd": 1064700,
+      "omr": 409500,
+      "price_from": false,
+      "available": true,
+      "available_count": 1,
+      "card_image": "https://muriya.photon.estate/muriya-assets/salalah/card-08.webp",
+      "plan_image": "https://muriya.photon.estate/muriya-assets/salalah/plan-08.webp",
+      "pdf": null
+    },
+    {
+      "id": "salalah-09",
+      "card_id": "09",
+      "community": "hawana-salalah",
+      "project": "Amazi",
+      "title": "Four-bedroom villa, 243 m²",
+      "type": "villa",
+      "bedrooms": [
+        4,
+        4
+      ],
+      "keys_months": 7,
+      "area": "243 m²",
+      "garden": "662 m² garden",
+      "usd": 1085546,
+      "omr": 417518,
+      "price_from": false,
+      "available": true,
+      "available_count": 1,
+      "card_image": "https://muriya.photon.estate/muriya-assets/salalah/card-09.webp",
+      "plan_image": "https://muriya.photon.estate/muriya-assets/salalah/plan-09.webp",
+      "pdf": null
+    },
+    {
+      "id": "sifah-heights",
+      "card_id": "heights",
+      "community": "jebel-sifah",
+      "project": "Jebel Sifah Heights",
+      "title": "Finished one-bedroom apartment",
+      "type": "apartment",
+      "bedrooms": [
+        1,
+        1
+      ],
+      "keys_months": 0,
+      "area": "",
+      "garden": "",
+      "usd": 169983,
+      "omr": 65378,
+      "price_from": true,
+      "available": true,
+      "available_count": null,
+      "card_image": "https://muriya.photon.estate/muriya-assets/sifah/card-heights.webp",
+      "plan_image": null,
+      "pdf": null
+    },
+    {
+      "id": "sifah-golf-lake",
+      "card_id": "golf-lake",
+      "community": "jebel-sifah",
+      "project": "Golf Lake",
+      "title": "Finished golf-side apartment",
+      "type": "apartment",
+      "bedrooms": [
+        1,
+        1
+      ],
+      "keys_months": 0,
+      "area": "",
+      "garden": "",
+      "usd": 227614,
+      "omr": 87544,
+      "price_from": true,
+      "available": true,
+      "available_count": null,
+      "card_image": "https://muriya.photon.estate/muriya-assets/sifah/card-golf-lake.webp",
+      "plan_image": null,
+      "pdf": null
+    },
+    {
+      "id": "sifah-solaris",
+      "card_id": "solaris",
+      "community": "jebel-sifah",
+      "project": "Solaris",
+      "title": "Two-bedroom apartment above the fairway",
+      "type": "apartment",
+      "bedrooms": [
+        2,
+        2
+      ],
+      "keys_months": 18,
+      "area": "85–96 m²",
+      "garden": "Garden options",
+      "usd": 221226,
+      "omr": 85087,
+      "price_from": true,
+      "available": true,
+      "available_count": null,
+      "card_image": "https://muriya.photon.estate/muriya-assets/sifah/card-solaris.webp",
+      "plan_image": null,
+      "pdf": null
+    },
+    {
+      "id": "sifah-olive-farms",
+      "card_id": "olive-farms",
+      "community": "jebel-sifah",
+      "project": "Olive Farms",
+      "title": "Detached home with a walled plot",
+      "type": "detached home",
+      "bedrooms": [
+        1,
+        3
+      ],
+      "keys_months": 36,
+      "area": "75–120 m² home",
+      "garden": "310–417 m² plot",
+      "usd": 240909,
+      "omr": 92657,
+      "price_from": true,
+      "available": true,
+      "available_count": null,
+      "card_image": "https://muriya.photon.estate/muriya-assets/sifah/card-olive-farms.webp",
+      "plan_image": null,
+      "pdf": null
+    },
+    {
+      "id": "sifah-raya",
+      "card_id": "raya",
+      "community": "jebel-sifah",
+      "project": "Raya",
+      "title": "Single-storey villa on golf or park",
+      "type": "villa",
+      "bedrooms": [
+        3,
+        4
+      ],
+      "keys_months": 18,
+      "area": "183 m²",
+      "garden": "Golf or park plots",
+      "usd": 516506,
+      "omr": 198656,
+      "price_from": true,
+      "available": true,
+      "available_count": null,
+      "card_image": "https://muriya.photon.estate/muriya-assets/sifah/card-raya.webp",
+      "plan_image": null,
+      "pdf": null
+    }
+  ]
+}

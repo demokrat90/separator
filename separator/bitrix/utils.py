@@ -34,6 +34,7 @@ from .retry import RETRY_KWARGS, TRANSIENT_ERRORS
 import separator.bitrix.tasks as bitrix_tasks
 import separator.bitbot.router as bitbot_router
 from separator.attribution import hooks as attribution_hooks
+from separator.waq import hooks as waq_hooks
 
 if settings.ASTERX_SERVER:
     from separator.asterx.models import Server
@@ -1574,6 +1575,14 @@ def event_processor(self, data):
                     text=text,
                     bitrix_user_id=user_id,
                     event_ts=data.get("ts"),
+                )
+                # waq warmup: a person wrote to the customer, the bot steps out
+                # (own table only, no HTTP, never raises).
+                waq_hooks.handle_operator_message(
+                    chat=chat,
+                    bitrix_user_id=user_id,
+                    has_content=bool(text or files),
+                    command=command_text if not files and command_text in ["#wa_block", "#wa_unblock"] else "",
                 )
 
                 if not files and command_text in ["#wa_block", "#wa_unblock"]:

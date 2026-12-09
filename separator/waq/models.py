@@ -152,9 +152,65 @@ class WaqFlow(models.Model):
         ),
     )
 
+    # ---- Warmup dialogue after "Yes" (warmup.py). Off unless switched on; the
+    # texts and buttons live in warmup_script, the homes in warmup_homes.
+    warmup_enabled = models.BooleanField(default=False, help_text="После «Yes» вести сценарий прогрева")
+    warmup_script = models.JSONField(default=dict, blank=True, help_text="Тексты и кнопки сценария (scenario.py)")
+    warmup_homes = models.JSONField(default=dict, blank=True, help_text="Сток домов сайта (homes.py)")
+    warmup_prices_max_age_days = models.PositiveIntegerField(default=14)
+    warmup_llm_enabled = models.BooleanField(default=False, help_text="Свободные ответы через LLM")
+    warmup_facts = models.TextField(blank=True, default="", help_text="Факты для LLM, приватно")
+    warmup_banned = models.TextField(
+        blank=True, default="", help_text="Стоп-слова, по одному в строке: ответ LLM с любым не отправляется"
+    )
+    warmup_disclosure = models.TextField(
+        blank=True, default="", help_text="Абзац раскрытия ИИ к первому ответу LLM; пусто — без него"
+    )
+    warmup_call_flow_id = models.CharField(max_length=64, blank=True, default="", help_text="id формы WhatsApp Flow")
+    warmup_call_flow_mode = models.CharField(
+        max_length=16,
+        choices=[("published", "published"), ("draft", "draft (только test_phones)")],
+        default="published",
+    )
+    warmup_call_flow_screen = models.CharField(max_length=64, blank=True, default="")
+    warmup_booked_stage_id = models.CharField(max_length=64, blank=True, default="")
+    warmup_booked_responsible_id = models.PositiveIntegerField(null=True, blank=True)
+    warmup_operator_ignore_ids = models.CharField(
+        max_length=255, blank=True, default="", help_text="id пользователей Битрикса через запятую (роботы)"
+    )
+    warmup_nudge_after_min = models.PositiveIntegerField(default=1230)
+    warmup_nudge_before_min = models.PositiveIntegerField(default=1350)
+    warmup_dialogue_days = models.PositiveIntegerField(default=7)
+
     class Meta:
         verbose_name = "WAQ flow"
         verbose_name_plural = "WAQ flows"
+
+    def clean(self):
+        """An invalid warmup script or stock is never saved (the same checks
+        run again right before every send)."""
+        from django.core.exceptions import ValidationError
+
+        from . import homes, scenario
+
+        errors = {}
+        if self.warmup_script or self.warmup_enabled:
+            problems = scenario.validate(self.warmup_script)
+            if problems:
+                errors["warmup_script"] = problems
+        if self.warmup_homes or self.warmup_enabled:
+            problems = homes.validate_stock(self.warmup_homes)
+            if problems:
+                errors["warmup_homes"] = problems
+        if self.warmup_nudge_after_min >= self.warmup_nudge_before_min:
+            errors["warmup_nudge_before_min"] = ["must be later than warmup_nudge_after_min"]
+        if self.warmup_nudge_before_min >= 24 * 60:
+            errors["warmup_nudge_before_min"] = ["must be inside the 24 h window"]
+        if errors:
+            raise ValidationError(errors)
+
+    def operator_ignore_ids(self):
+        return {part.strip() for part in (self.warmup_operator_ignore_ids or "").split(",") if part.strip()}
 
     def __str__(self):
         return f"{self.name or 'flow'} ({self.campaign_id})"
@@ -346,6 +402,10 @@ class WaqEvent(models.Model):
     KIND_QUEUE_ERROR = "queue_error"
     KIND_NOTIFY_ERROR = "notify_error"  # a flow notification (Bitrix / Telegram) failed
     KIND_TRANSCRIPT = "transcript"  # the deal comment with the dialogue: its id and text hash
+    # Warmup dialogue (warmup.py).
+    KIND_DIALOGUE_IN = "dialogue_in"  # one per processed inbound message id of a dialogue (dedup)
+    KIND_WARMUP = "warmup"  # a step of the dialogue that is not a message (blocked send, fallback...)
+    KIND_OPERATOR = "operator"  # a person wrote in the open line: the bot is out
 
     lead = models.ForeignKey(
         WaqLead, on_delete=models.SET_NULL, null=True, blank=True, related_name="events"
@@ -378,11 +438,14 @@ class WaqMessage(models.Model):
     KIND_REPLY = "reply"
     KIND_CLARIFY = "clarify"
     KIND_INBOUND = "inbound"
+    # A message of the warmup dialogue (carousel, node, plan, form...).
+    KIND_DIALOGUE = "dialogue"
     KIND_CHOICES = [
         (KIND_TEMPLATE, "template"),
         (KIND_REPLY, "reply"),
         (KIND_CLARIFY, "clarify"),
         (KIND_INBOUND, "inbound"),
+        (KIND_DIALOGUE, "dialogue"),
     ]
 
     lead = models.ForeignKey(WaqLead, on_delete=models.SET_NULL, null=True, blank=True, related_name="messages")
@@ -408,3 +471,91 @@ class WaqMessage(models.Model):
 
     def __str__(self):
         return f"{self.direction} {self.kind} deal {self.deal_id}"
+
+
+class WaqDialogue(models.Model):
+    """The warmup dialogue of one qualified lead (warmup.py), one per lead.
+
+    The bot answers inbound messages only in `active` and `quiet`; every other
+    state means the bot is out (the customer's messages reach people in the
+    open line anyway).
+    """
+
+    STATE_ACTIVE = "active"
+    STATE_QUIET = "quiet"  # chose Monthly updates
+    STATE_STOPPED = "stopped"
+    STATE_OPERATOR = "operator"  # a person wrote in the open line
+    STATE_BOOKED = "booked"
+    STATE_FALLBACK = "fallback"  # no carousel could be built: people lead
+    STATE_HUMAN = "human"  # the customer asked for a person
+    STATE_CLOSED = "closed"
+    STATE_CHOICES = [
+        (STATE_ACTIVE, "active"),
+        (STATE_QUIET, "quiet (monthly updates)"),
+        (STATE_STOPPED, "stopped"),
+        (STATE_OPERATOR, "operator took over"),
+        (STATE_BOOKED, "booked"),
+        (STATE_FALLBACK, "fallback (no carousel)"),
+        (STATE_HUMAN, "asked for a person"),
+        (STATE_CLOSED, "closed"),
+    ]
+    ANSWERING_STATES = (STATE_ACTIVE, STATE_QUIET)
+
+    lead = models.OneToOneField(WaqLead, on_delete=models.CASCADE, related_name="dialogue")
+    phone = models.CharField(max_length=32, db_index=True)
+    deal_id = models.PositiveBigIntegerField()
+    flow = models.ForeignKey(WaqFlow, on_delete=models.SET_NULL, null=True, blank=True, related_name="dialogues")
+    state = models.CharField(max_length=16, choices=STATE_CHOICES, default=STATE_ACTIVE, db_index=True)
+
+    started_at = models.DateTimeField(default=timezone.now, db_index=True)
+    # The customer's latest message: the 24 h window is counted from it.
+    last_inbound_at = models.DateTimeField()
+    # Inbound messages AFTER the start ("Yes" itself is not counted).
+    inbound_count = models.PositiveIntegerField(default=0)
+    last_out_at = models.DateTimeField(null=True, blank=True)
+
+    carousel_wamid = models.CharField(max_length=255, blank=True, default="")
+    # Set under the row lock BEFORE the request: never a second one.
+    bridge_sent_at = models.DateTimeField(null=True, blank=True)
+    nudge_sent_at = models.DateTimeField(null=True, blank=True)
+    holding_sent_at = models.DateTimeField(null=True, blank=True)
+    updates_opt_in_at = models.DateTimeField(null=True, blank=True)
+    stopped_at = models.DateTimeField(null=True, blank=True)
+    operator_at = models.DateTimeField(null=True, blank=True)
+    human_at = models.DateTimeField(null=True, blank=True)
+    booked_at = models.DateTimeField(null=True, blank=True)
+    closed_at = models.DateTimeField(null=True, blank=True)
+    # {"form": {...}} or {"slot": "..."}, plus "home": the title ('' if none).
+    booking = models.JSONField(default=dict, blank=True)
+    # The card whose "Book a call" was tapped (kept for the booking).
+    book_card_id = models.CharField(max_length=128, blank=True, default="")
+    llm_answers = models.PositiveIntegerField(default=0)
+    disclosed_at = models.DateTimeField(null=True, blank=True)
+    homes_shown = models.JSONField(default=list, blank=True)
+    communities_shown = models.JSONField(default=list, blank=True)
+    # Reply buttons of the latest bot messages ({"id", "title"}): a typed text
+    # equal to a title counts as that tap; an @slot title is read from here.
+    last_buttons = models.JSONField(default=list, blank=True)
+
+    class Meta:
+        indexes = [models.Index(fields=["phone", "state"], name="waq_dialogue_phone_state")]
+
+    def __str__(self):
+        return f"dialogue deal {self.deal_id} ({self.state})"
+
+
+class WaqMediaCache(models.Model):
+    """A Graph media id per source image URL (a webp plan converted to JPEG and
+    uploaded once; Meta keeps uploaded media for 30 days, we reuse it for 25)."""
+
+    # Media ids belong to the sender number they were uploaded to.
+    phone_id = models.CharField(max_length=64)
+    url = models.CharField(max_length=500)
+    media_id = models.CharField(max_length=255)
+    uploaded_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["phone_id", "url"], name="waq_media_phone_url_uniq")]
+
+    def __str__(self):
+        return self.url

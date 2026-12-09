@@ -15,7 +15,7 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from . import alerts, classify, flows, hooks, journal, localtime, notify, trace, transcript
+from . import alerts, classify, flows, hooks, journal, localtime, notify, trace, transcript, warmup
 from .gate import KIND_CONFIRMATION, KIND_REMINDER, gate, post_message, wamid_of
 from .models import WaqEvent, WaqLead, WaqPhone, WaqSettings
 
@@ -203,6 +203,7 @@ def run_schedule():
     closed = _close_after_reply(cfg, now)
     _notice_undelivered(cfg, now)
     _resync_transcripts(now)
+    _warmup_schedule(now)
 
     if not cfg.reminder_enabled:
         return {"no_answer": expired, "closed_after_reply": closed, "reminders": "disabled"}
@@ -225,6 +226,17 @@ def run_schedule():
         status = gate(lead.id, KIND_REMINDER).status
         outcomes[status] = outcomes.get(status, 0) + 1
     return {"no_answer": expired, "closed_after_reply": closed, **outcomes}
+
+
+def _warmup_schedule(now):
+    """Warmup dialogues: the nudge to the silent ones, closing the old ones
+    (warmup.run_schedule). Never raises; the result is not part of ours."""
+    try:
+        from . import warmup
+
+        warmup.run_schedule(now)
+    except Exception as exc:
+        logger.error("waq: warmup schedule failed: %s", alerts.error_brief(exc))
 
 
 def _resync_transcripts(now):
@@ -314,6 +326,33 @@ def _notice_undelivered(cfg, now):
         _timeline_comment(cfg, lead, UNDELIVERED_COMMENT)
         notify.notify(lead, notify.KIND_UNDELIVERED, " · ".join(p for p in (UNDELIVERED_COMMENT, lead.project) if p))
     return noticed
+
+
+# ------------------------------------------------------------------------ warmup
+
+
+@shared_task(queue=QUEUE, acks_late=False, ignore_result=True)
+def warmup_start(dialogue_id, question=None):
+    """Carousel after "Yes" in a warmup flow (warmup.start)."""
+    return warmup.start(dialogue_id, question)
+
+
+@shared_task(queue=QUEUE, acks_late=False, ignore_result=True)
+def warmup_bridge(dialogue_id):
+    """The bridge node, bridge_delay_seconds after the carousel (warmup.bridge)."""
+    return warmup.bridge(dialogue_id)
+
+
+@shared_task(queue=QUEUE, acks_late=False, ignore_result=True)
+def process_dialogue(dialogue_id, message):
+    """An inbound message of a warmup dialogue (queued by the hook)."""
+    return warmup.process(dialogue_id, message)
+
+
+@shared_task(queue=QUEUE, acks_late=False, ignore_result=True)
+def warmup_operator(dialogue_ids):
+    """Operator takeover of dialogues the hook found locked by a send."""
+    return warmup.operator_takeover(dialogue_ids)
 
 
 # ------------------------------------------------------------------------ statuses
@@ -559,10 +598,15 @@ def process_reply(lead_id, message):
         # The latest inbound message (a flow lead is closed a day after it).
         lead.last_inbound_at = now
         update.append("last_inbound_at")
+        warmup_dialogue = None
         if is_qual:
             lead.state = WaqLead.STATE_QUALIFIED
             lead.outcome_source = source or ""
             update += ["state", "outcome_source"]
+            if warmup.applies(lead):
+                # The warmup dialogue replaces reply_qual; created with the
+                # qualification, started by its own task after the commit.
+                warmup_dialogue = warmup.create_dialogue(lead, now)
         elif label in (classify.NOT_LEAD, classify.STOP):
             is_stop = label == classify.STOP
             lead.state = WaqLead.STATE_STOPPED if is_stop else WaqLead.STATE_NOT_LEAD
@@ -593,6 +637,10 @@ def process_reply(lead_id, message):
 
     cfg = WaqSettings.load()
 
+    if warmup_dialogue is not None:
+        question = classify.message_text(message) if label == classify.QUAL_QUESTION else None
+        warmup.queue_start(warmup_dialogue.id, question or None)
+
     if unclear:
         return _handle_unclear(cfg, lead)
 
@@ -608,7 +656,8 @@ def process_reply(lead_id, message):
     #    about templates; the customer wrote to us first). The closing reply
     #    belongs to the state this message set; WHO/COMPANY only while waiting.
     closing_state = lead.state if lead.state in CLOSING_STATES else None
-    reply = (_reply_text(cfg, lead, label) or "").strip()
+    # A warmup dialogue answers with its carousel instead (warmup.start).
+    reply = "" if warmup_dialogue is not None else (_reply_text(cfg, lead, label) or "").strip()
     reply_status = _send_reply(lead.id, reply, closing_state) if reply else REPLY_EMPTY
     # 2. The operator sees every message the bot actually sent.
     if reply_status == REPLY_SENT:
@@ -648,7 +697,8 @@ def process_reply(lead_id, message):
 
     # 4. A question in a flow: a person gets it verbatim right away (one
     #    notification per inbound message - duplicates stopped above).
-    if in_flow and label == classify.QUAL_QUESTION:
+    # (A warmup dialogue answers the question itself and notifies when it cannot.)
+    if in_flow and label == classify.QUAL_QUESTION and warmup_dialogue is None:
         notify.notify(lead, notify.KIND_QUESTION, notify.question_text(lead, classify.message_text(message)))
 
     if is_qual:

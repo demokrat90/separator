@@ -25,6 +25,10 @@ KIND_UNDELIVERED = "undelivered"
 KIND_QUESTION = "question"
 KIND_UNCLEAR = "unclear"
 KIND_DEAL_NOT_UPDATED = "deal_not_updated"
+# Warmup dialogue (warmup.py).
+KIND_BOOKED = "booked"  # a call was requested (form or slot button)
+KIND_HUMAN = "human"  # the customer asked for a person in the chat
+KIND_WARMUP = "warmup"  # no carousel, a misconfigured script, "No" after "Yes"...
 
 QUESTION_MAX = 1000
 

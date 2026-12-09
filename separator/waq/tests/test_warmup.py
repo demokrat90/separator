@@ -1,0 +1,1191 @@
+"""Warmup dialogue after "Yes": start, buttons and actions, form, plan, free
+text (LLM mocked), nudge, operator takeover, hooks, journal. Every Graph,
+Bitrix, Telegram and Anthropic call is a fake."""
+
+import copy
+import json
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+from django.utils import timezone
+
+from separator.waq import agent, classify, hooks, homes, journal, notify, scenario, tasks, transcript, warmup
+from separator.waq.models import WaqDialogue, WaqEvent, WaqLead, WaqMessage, WaqPhone
+
+from .conftest import CUSTOMER, CUSTOMER_2, make_flow, make_flow_lead
+from .test_reply import bot, comments_of, interactive_tap, llm, notified, text_message, waiting_lead  # noqa: F401
+
+pytestmark = pytest.mark.django_db
+
+FIXTURES = Path(__file__).parent / "fixtures"
+SALALAH_VILLA = {"community_slug": "hawana-salalah", "property_type": "Villa", "request": "", "house_name": ""}
+SIFAH_VILLA = {"community_slug": "jebel-sifah", "property_type": "Villa", "request": "", "house_name": ""}
+
+
+def load(name):
+    return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
+
+
+def fresh_stock():
+    stock = load("warmup_homes.json")
+    stock["price_date"] = timezone.localdate().isoformat()
+    return stock
+
+
+@pytest.fixture()
+def queued(monkeypatch):
+    calls = []
+    for name in ("warmup_start", "warmup_bridge", "process_dialogue", "warmup_operator"):
+        task = getattr(tasks, name)
+        monkeypatch.setattr(task, "apply_async", lambda *a, _n=name, **kw: calls.append((_n, kw)))
+    return calls
+
+
+@pytest.fixture()
+def uploads(monkeypatch):
+    """Fake media.jpeg_media_id: records the url, answers with an id (or None)."""
+    from separator.waq import media
+
+    seen = []
+
+    def fake(phone, url):
+        seen.append(url)
+        return fake.answer
+
+    fake.answer = "media-id-1"
+    fake.seen = seen
+    monkeypatch.setattr(media, "jpeg_media_id", fake)
+    return fake
+
+
+@pytest.fixture()
+def wflow(bot):
+    bot.cfg.button_yes_texts = "Test Yes Label"
+    bot.cfg.button_no_texts = "Test No Label"
+    bot.cfg.save()
+    return make_flow(
+        qualified_stage_id="C1:FLOW_STAGE",
+        responsible_user_id=5,
+        reply_qual="FLOW-QUAL",
+        reply_qual_question="FLOW-QUESTION",
+        reply_stop="FLOW-STOP",
+        warmup_enabled=True,
+        warmup_script=load("warmup_script.json"),
+        warmup_homes=fresh_stock(),
+        warmup_facts="FACTS: test facts",
+        warmup_banned="guaranteed\nshareholder",
+        warmup_booked_stage_id="C1:BOOKED",
+        warmup_booked_responsible_id=31,
+        notify_bitrix_user_id=9,
+    )
+
+
+@pytest.fixture()
+def w(bot, wflow, queued, uploads, notified):
+    class W:
+        pass
+
+    ns = W()
+    ns.bot, ns.flow, ns.queued, ns.uploads, ns.notified = bot, wflow, queued, uploads, notified
+    return ns
+
+
+def dialogue_for(flow, payload=None, phone=CUSTOMER, **fields):
+    lead = make_flow_lead(
+        flow,
+        phone=phone,
+        state=WaqLead.STATE_QUALIFIED,
+        confirmation_attempted_at=timezone.now() - timedelta(hours=1),
+        confirmation_sent_at=timezone.now() - timedelta(hours=1),
+        replied_at=timezone.now(),
+        payload=payload if payload is not None else dict(SALALAH_VILLA),
+    )
+    values = {"state": WaqDialogue.STATE_ACTIVE, "last_inbound_at": timezone.now()}
+    values.update(fields)
+    dialogue = warmup.create_dialogue(lead, timezone.now())
+    WaqDialogue.objects.filter(pk=dialogue.pk).update(**values)
+    dialogue.refresh_from_db()
+    return dialogue
+
+
+def payloads(bot):
+    return [call["payload"] for call in bot.graph.calls if call["endpoint"].endswith("/messages")]
+
+
+def last(bot):
+    return payloads(bot)[-1]
+
+
+def body_of(payload):
+    if payload["type"] == "text":
+        return payload["text"]["body"]
+    if payload["type"] == "interactive":
+        return payload["interactive"]["body"]["text"]
+    return payload[payload["type"]].get("caption", "")
+
+
+def node_text(flow, node_id, **values):
+    values.setdefault("tz", warmup.tz_label(flow.warmup_script, CUSTOMER))
+    return scenario.render(flow.warmup_script["nodes"][node_id]["text"], values)
+
+
+def button_ids(payload):
+    return [b["reply"]["id"] for b in payload["interactive"]["action"]["buttons"]]
+
+
+def tap(button_id, title="Some Title", message_id="wamid.D1"):
+    return interactive_tap(button_id, title, message_id)
+
+
+def state(dialogue):
+    dialogue.refresh_from_db()
+    return dialogue.state
+
+
+# ----------------------------------------------------------------------- start
+
+
+def test_yes_in_a_warmup_flow_creates_the_dialogue_and_sends_no_reply_qual(w):
+    lead = waiting_lead(campaign_id=w.flow.campaign_id, flow=w.flow, payload=dict(SALALAH_VILLA))
+    assert tasks.process_reply(lead.id, {"id": "wamid.Y", "type": "button", "text": "x", "payload": "waq:yes"}) == (
+        "qualified"
+    )
+    assert payloads(w.bot) == []  # no FLOW-QUAL
+    dialogue = WaqDialogue.objects.get(lead=lead)
+    assert dialogue.state == WaqDialogue.STATE_ACTIVE and dialogue.inbound_count == 0
+    assert dialogue.flow_id == w.flow.id and dialogue.phone == CUSTOMER
+    assert w.queued == [("warmup_start", {"args": [dialogue.id, None], "argsrepr": "(redacted)", "kwargsrepr": "{}"})]
+    # Deal moved and commented exactly as without warmup.
+    methods = [method for method, _ in w.bot.bitrix]
+    assert "crm.deal.update" in methods
+    assert any(c.startswith("AI: КВАЛ") for c in comments_of(w.bot))
+
+
+def test_question_in_a_warmup_flow_goes_to_the_start_task_not_to_a_notification(w, llm):
+    llm.label = classify.QUAL_QUESTION
+    lead = waiting_lead(campaign_id=w.flow.campaign_id, flow=w.flow)
+    tasks.process_reply(lead.id, text_message("What is the payment plan?"))
+    dialogue = WaqDialogue.objects.get(lead=lead)
+    assert w.queued[0][1]["args"] == [dialogue.id, "What is the payment plan?"]
+    assert payloads(w.bot) == []
+    assert not [n for n in w.notified if n[1] == notify.KIND_QUESTION]
+
+
+def test_flow_without_warmup_and_lead_without_flow_are_unchanged(w):
+    plain = make_flow(campaign_id="90000000002", reply_qual="PLAIN-QUAL")
+    lead = waiting_lead(campaign_id=plain.campaign_id, flow=plain)
+    tasks.process_reply(lead.id, {"id": "wamid.P", "type": "button", "text": "x", "payload": "waq:yes"})
+    assert [body_of(p) for p in payloads(w.bot)] == ["PLAIN-QUAL"]
+    no_flow = waiting_lead(phone=CUSTOMER_2)
+    tasks.process_reply(no_flow.id, {"id": "wamid.Q", "type": "button", "text": "x", "payload": "waq:yes"})
+    assert [body_of(p) for p in payloads(w.bot)] == ["PLAIN-QUAL", "QUAL-TEXT"]
+    assert not WaqDialogue.objects.exists()
+    assert w.queued == []
+
+
+def test_warmup_switched_off_or_not_a_test_number_keeps_the_old_reply(w):
+    w.flow.test_phones = CUSTOMER_2
+    w.flow.save()
+    lead = waiting_lead(campaign_id=w.flow.campaign_id, flow=w.flow)
+    tasks.process_reply(lead.id, {"id": "wamid.Y", "type": "button", "text": "x", "payload": "waq:yes"})
+    assert [body_of(p) for p in payloads(w.bot)] == ["FLOW-QUAL"]
+    assert not WaqDialogue.objects.exists()
+
+
+def test_start_sends_the_carousel_then_queues_the_bridge(w, django_capture_on_commit_callbacks):
+    dialogue = dialogue_for(w.flow)
+    with django_capture_on_commit_callbacks(execute=True):
+        assert warmup.start(dialogue.id) == "started"
+    payload = last(w.bot)
+    interactive = payload["interactive"]
+    assert payload["type"] == "interactive" and interactive["type"] == "carousel"
+    assert interactive["body"]["text"] == w.flow.warmup_script["carousel"]["caption"]
+    cards = interactive["action"]["cards"]
+    assert len(cards) == 10
+    first = cards[0]
+    assert first["type"] == "button" and first["card_index"] == 0
+    assert first["header"] == {"type": "image", "image": {"link": homes.find_card(w.flow.warmup_homes, "salalah-10")
+                                                          .home["card_image"]}}
+    assert [b["quick_reply"]["id"] for b in first["action"]["buttons"]] == ["waq:pdf:salalah-10~0", "waq:book:salalah-10~0"]
+    assert [b["type"] for b in first["action"]["buttons"]] == ["quick_reply", "quick_reply"]
+    assert [b["quick_reply"]["title"] for b in first["action"]["buttons"]] == ["PDF & floor plan", "Book a call"]
+    assert all(len(card["body"]["text"]) <= 160 for card in cards)
+    dialogue.refresh_from_db()
+    assert dialogue.carousel_wamid.startswith("wamid.TEST")
+    assert dialogue.homes_shown[0] == "salalah-10~0" and dialogue.communities_shown == ["hawana-salalah"]
+    assert w.queued == [("warmup_bridge", {"args": [dialogue.id], "argsrepr": "(redacted)", "kwargsrepr": "{}",
+                                           "countdown": 7})]
+    # The operator sees the carousel and the note; the journal has it.
+    shown = [entry["args"][2] for entry in w.bot.open_line]
+    assert shown[0].startswith(w.flow.warmup_script["carousel"]["caption"] + "\nКарусель: One-bedroom twin villa — $294,862")
+    assert shown[1] == w.flow.warmup_script["openline_notes"]["start"]
+    row = WaqMessage.objects.get(kind=WaqMessage.KIND_DIALOGUE)
+    assert row.direction == "out" and row.wamid == dialogue.carousel_wamid and "Карусель:" in row.text
+
+
+def test_one_home_goes_as_an_image_message_with_the_card_buttons(w):
+    stock = fresh_stock()
+    for home in stock["homes"]:
+        if home["id"] != "sifah-raya":
+            home["available"] = False
+    w.flow.warmup_homes = stock
+    w.flow.save()
+    dialogue = dialogue_for(w.flow, dict(SIFAH_VILLA))
+    warmup.start(dialogue.id)
+    payload = last(w.bot)
+    assert payload["interactive"]["type"] == "button"
+    assert payload["interactive"]["header"] == {"type": "image", "image": {"id": "media-id-1"}}
+    assert button_ids(payload) == ["waq:pdf:sifah-raya", "waq:book:sifah-raya"]
+    text = body_of(payload)
+    assert "*Single-storey villa on golf or park - Raya*" in text and "{" not in text
+    assert w.uploads.seen == [stock["homes"][-1]["card_image"]]
+    assert w.queued[-1][0] == "warmup_bridge"
+
+
+@pytest.mark.parametrize("problem", ["stale", "empty", "none"])
+def test_no_carousel_falls_back_to_reply_qual(w, problem):
+    stock = fresh_stock()
+    if problem == "stale":
+        stock["price_date"] = (timezone.localdate() - timedelta(days=30)).isoformat()
+    elif problem == "empty":
+        stock = {}
+    else:
+        for home in stock["homes"]:
+            if home["community"] == "jebel-sifah":
+                home["available"] = False
+    w.flow.warmup_homes = stock
+    w.flow.save()
+    dialogue = dialogue_for(w.flow, dict(SIFAH_VILLA))
+    assert warmup.start(dialogue.id) == "fallback"
+    assert [body_of(p) for p in payloads(w.bot)] == ["FLOW-QUAL"]
+    assert state(dialogue) == WaqDialogue.STATE_FALLBACK
+    reason = {"stale": homes.PROBLEM_STALE, "empty": homes.PROBLEM_NO_STOCK, "none": homes.PROBLEM_NO_HOMES}[problem]
+    assert f"AI: карусель не собрана: {reason}" in comments_of(w.bot)
+    assert any(kind == notify.KIND_WARMUP and reason in text for _, kind, text in w.notified)
+    assert any("carousel not built" in alert for alert in w.bot.alerts)
+    assert w.flow.warmup_script["openline_notes"]["fallback"] in [e["args"][2] for e in w.bot.open_line]
+    assert w.queued == []  # no bridge
+    # The bot is out: a later message gets nothing.
+    assert warmup.process(dialogue.id, text_message("hello?", "wamid.Z")) == "silent: fallback"
+
+
+def test_start_with_a_question_answers_it_instead_of_the_bridge(w):
+    dialogue = dialogue_for(w.flow)
+    warmup.start(dialogue.id, "Can I pay in euros?")
+    assert body_of(last(w.bot)) == node_text(w.flow, "holding")
+    assert any(kind == notify.KIND_QUESTION and "Can I pay in euros?" in text for _, kind, text in w.notified)
+    assert [name for name, _ in w.queued] == []
+
+
+def test_bridge_once_and_only_to_the_silent(w):
+    dialogue = dialogue_for(w.flow)
+    assert warmup.bridge(dialogue.id) == warmup.SENT
+    assert body_of(last(w.bot)) == node_text(w.flow, "bridge")
+    assert button_ids(last(w.bot)) == ["waq:go:why", "waq:go:pay", "waq:go:coasts"]
+    assert warmup.bridge(dialogue.id) == warmup.BLOCKED
+    other = dialogue_for(w.flow, phone=CUSTOMER_2, inbound_count=1)
+    assert warmup.bridge(other.id) == warmup.BLOCKED
+    assert len(payloads(w.bot)) == 1
+
+
+# ------------------------------------------------------------- buttons, actions
+
+
+def test_node_button_sends_the_node_and_counts_the_inbound(w):
+    dialogue = dialogue_for(w.flow)
+    assert warmup.process(dialogue.id, tap("waq:go:why")) == warmup.SENT
+    payload = last(w.bot)
+    assert body_of(payload) == node_text(w.flow, "why")
+    assert button_ids(payload) == ["waq:go:pay", "waq:go:@call", "waq:go:notready"]
+    dialogue.refresh_from_db()
+    assert dialogue.inbound_count == 1
+    assert [b["title"] for b in dialogue.last_buttons[:3]] == ["Payment & buying", "Choose call time", "Not ready yet"]
+    # The same message again changes nothing.
+    assert warmup.process(dialogue.id, tap("waq:go:why")) == "duplicate"
+    assert len(payloads(w.bot)) == 1
+
+
+def test_typed_button_title_counts_as_the_tap(w):
+    dialogue = dialogue_for(w.flow)
+    warmup.process(dialogue.id, tap("waq:go:bridge", message_id="wamid.A"))
+    warmup.process(dialogue.id, text_message("  compare TWO coasts ", "wamid.B"))
+    assert body_of(last(w.bot)) == node_text(w.flow, "coasts")
+
+
+def test_call_without_a_form_sends_the_fallback_with_slots(w):
+    dialogue = dialogue_for(w.flow)
+    warmup.process(dialogue.id, tap("waq:go:@call"))
+    payload = last(w.bot)
+    assert body_of(payload) == node_text(w.flow, "call_fallback")
+    assert button_ids(payload) == ["waq:go:@slot:0", "waq:go:@slot:1", "waq:go:notready"]
+
+
+def test_call_with_a_published_form(w):
+    w.flow.warmup_call_flow_id = "1234567890"
+    w.flow.warmup_call_flow_screen = "CHOOSE_TIME"
+    w.flow.save()
+    dialogue = dialogue_for(w.flow)
+    warmup.process(dialogue.id, tap("waq:go:@call"))
+    assert last(w.bot) == {
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": CUSTOMER.lstrip("+"),
+        "type": "interactive",
+        "interactive": {
+            "type": "flow",
+            "body": {"text": node_text(w.flow, "call")},
+            "action": {
+                "name": "flow",
+                "parameters": {
+                    "flow_message_version": "3",
+                    "flow_id": "1234567890",
+                    "flow_cta": "Choose a time",
+                    "flow_action": "navigate",
+                    "flow_action_payload": {"screen": "CHOOSE_TIME"},
+                    "flow_token": f"waq:{dialogue.id}",
+                },
+            },
+        },
+    }
+
+
+def test_draft_form_only_to_test_numbers(w):
+    w.flow.warmup_call_flow_id = "1234567890"
+    w.flow.warmup_call_flow_screen = "BOOK_CALL"
+    w.flow.warmup_call_flow_mode = "draft"
+    w.flow.save()
+    stranger = dialogue_for(w.flow)
+    warmup.process(stranger.id, tap("waq:go:@call", message_id="wamid.S"))
+    assert body_of(last(w.bot)) == node_text(w.flow, "call_fallback")
+    w.flow.test_phones = f"{CUSTOMER}\n{CUSTOMER_2}"
+    w.flow.save()
+    tester = dialogue_for(w.flow, phone=CUSTOMER_2)
+    warmup.process(tester.id, tap("waq:go:@call", message_id="wamid.T"))
+    parameters = last(w.bot)["interactive"]["action"]["parameters"]
+    assert parameters["mode"] == "draft" and parameters["flow_action_payload"] == {"screen": "BOOK_CALL"}
+
+
+def test_form_without_a_screen_is_not_available(w):
+    w.flow.warmup_call_flow_id = "1234567890"
+    w.flow.warmup_call_flow_screen = ""
+    w.flow.save()
+    dialogue = dialogue_for(w.flow)
+    warmup.process(dialogue.id, tap("waq:go:@call"))
+    assert body_of(last(w.bot)) == node_text(w.flow, "call_fallback")
+
+
+def test_flow_data_fills_tz_and_dates_in_the_customers_zone(w):
+    w.flow.warmup_call_flow_id = "1234567890"
+    w.flow.warmup_call_flow_screen = "BOOK_CALL"
+    w.flow.warmup_script["flow_data"] = {
+        "tz_label": "Times in {tz}",
+        "min_date": "{min_date}",
+        "max_date": "{max_date}",
+        "times": [{"id": "09:00", "title": "09:00"}],
+        "slots": 4,
+    }
+    w.flow.save()
+    dialogue = dialogue_for(w.flow)
+    warmup.process(dialogue.id, tap("waq:go:@call"))
+    data = last(w.bot)["interactive"]["action"]["parameters"]["flow_action_payload"]["data"]
+    today = timezone.now().astimezone(warmup.localtime.display_timezone(CUSTOMER)).date()
+    assert data == {
+        "tz_label": "Times in " + warmup.tz_label(w.flow.warmup_script, CUSTOMER),
+        "min_date": (today + timedelta(days=1)).isoformat(),
+        "max_date": (today + timedelta(days=14)).isoformat(),
+        "times": [{"id": "09:00", "title": "09:00"}],
+        "slots": 4,
+    }
+    bad = copy.deepcopy(w.flow.warmup_script)
+    bad["flow_data"] = {"x": "{day}"}
+    assert any("flow_data.x" in error for error in scenario.validate(bad))
+
+
+def test_tz_label_default_is_the_city_only(w):
+    script = {k: v for k, v in w.flow.warmup_script.items() if k != "tz_label"}
+    assert warmup.tz_label(script, "+447400123456") == "London"
+    assert warmup.tz_label({"tz_label": "{city} time"}, "+447400123456") == "London time"
+
+
+@pytest.mark.parametrize(
+    "phone, zone",
+    [
+        ("+447400123456", "Europe/London"),  # a UK mobile: not Guernsey
+        ("+442079460000", "Europe/London"),
+        ("+79161234567", "Europe/Moscow"),  # not Almaty
+        ("+919812345678", "Asia/Kolkata"),  # not the old Calcutta
+        ("+393123456789", "Europe/Rome"),
+        ("+971501234567", "Asia/Dubai"),
+    ],
+)
+def test_display_timezone(phone, zone):
+    assert warmup.localtime.display_timezone(phone).key == zone
+
+
+def test_slot_button_books_the_call(w):
+    dialogue = dialogue_for(w.flow)
+    warmup.process(dialogue.id, tap("waq:go:@call", message_id="wamid.A"))
+    assert warmup.process(dialogue.id, tap("waq:go:@slot:1", "whatever", "wamid.B")) == "booked (sent)"
+    assert body_of(last(w.bot)) == node_text(w.flow, "booked_slot", slot="Tomorrow afternoon")
+    dialogue.refresh_from_db()
+    assert dialogue.state == WaqDialogue.STATE_BOOKED and dialogue.booked_at
+    assert dialogue.booking == {"slot": "Tomorrow afternoon", "home": ""}
+    updates = [data for method, data in w.bot.bitrix if method == "crm.deal.update"]
+    assert updates == [{"id": dialogue.deal_id, "fields": {"STAGE_ID": "C1:BOOKED", "ASSIGNED_BY_ID": 31}}]
+    assert ("crm.contact.update", {"id": "501", "fields": {"ASSIGNED_BY_ID": 31}}) in w.bot.bitrix
+    zone = warmup.localtime.display_timezone(CUSTOMER).key
+    assert f"AI: ЗАПИСЬ НА ЗВОНОК · Tomorrow afternoon ({zone})" in comments_of(w.bot)
+    assert any(kind == notify.KIND_BOOKED for _, kind, _t in w.notified)
+    assert w.flow.warmup_script["openline_notes"]["booked"] in [e["args"][2] for e in w.bot.open_line]
+    # The bot is out after the booking.
+    assert warmup.process(dialogue.id, text_message("thanks", "wamid.C")) == "silent: booked"
+
+
+def test_form_answer_books_with_the_form_values(w):
+    w.flow.warmup_script["form_fields"] = {"day": "date", "time": "slot", "format": "format"}
+    w.flow.save()
+    dialogue = dialogue_for(w.flow)
+    WaqDialogue.objects.filter(pk=dialogue.pk).update(book_card_id="salalah-10~1")
+    form = {"date": "2026-12-11", "slot": "10:30", "format": "Zoom", "flow_token": f"waq:{dialogue.id}"}
+    message = {"id": "wamid.F", "type": "interactive", "text": hooks.FORM_TEXT, "payload": "waq:form", "form": form}
+    assert warmup.process(dialogue.id, message) == "booked (sent)"
+    assert body_of(last(w.bot)) == node_text(w.flow, "booked", day="Fri 11 Dec", time="10:30", format="Zoom")
+    dialogue.refresh_from_db()
+    assert dialogue.booking == {"form": form, "home": "One-bedroom twin villa"}
+    zone = warmup.localtime.display_timezone(CUSTOMER).key
+    assert f"AI: ЗАПИСЬ НА ЗВОНОК · Fri 11 Dec, 10:30, Zoom ({zone}) · дом: One-bedroom twin villa" in comments_of(w.bot)
+    assert not WaqEvent.objects.filter(kind=WaqEvent.KIND_WARMUP, data__step="form token mismatch").exists()
+
+
+def test_form_with_the_real_field_names_shows_the_day_as_a_date(w):
+    """The Meta form: CalendarPicker `day` (YYYY-MM-DD), ChipsSelector `time`,
+    RadioButtonsGroup `method` (form_fields: format -> method)."""
+    dialogue = dialogue_for(w.flow)
+    form = {"day": "2026-12-10", "time": "09:00", "method": "Google Meet", "flow_token": f"waq:{dialogue.id}"}
+    warmup.process(dialogue.id, {"id": "wamid.F", "type": "interactive", "payload": "waq:form", "form": form})
+    assert body_of(last(w.bot)) == node_text(w.flow, "booked", day="Thu 10 Dec", time="09:00", format="Google Meet")
+    assert "2026-12-10" not in body_of(last(w.bot))
+
+
+def test_form_without_the_fields_the_node_needs_is_not_answered_but_booked(w):
+    dialogue = dialogue_for(w.flow)
+    message = {"id": "wamid.F", "type": "interactive", "payload": "waq:form", "form": {"x": "1", "flow_token": "waq:0"}}
+    assert warmup.process(dialogue.id, message) == "booked (misconfigured)"
+    assert payloads(w.bot) == []
+    assert state(dialogue) == WaqDialogue.STATE_BOOKED
+    assert WaqEvent.objects.filter(kind=WaqEvent.KIND_MISCONFIGURED).exists()
+    assert WaqEvent.objects.filter(kind=WaqEvent.KIND_WARMUP, data__step="form token mismatch").exists()
+    assert any(kind == notify.KIND_WARMUP for _, kind, _t in w.notified)
+
+
+def test_booking_with_a_failing_deal_update(w):
+    w.bot.failing.add("crm.deal.update")
+    dialogue = dialogue_for(w.flow)
+    warmup.process(dialogue.id, tap("waq:go:@slot:0", message_id="wamid.A"))
+    assert any(kind == notify.KIND_DEAL_NOT_UPDATED and warmup.BOOKED_NOT_UPDATED in text
+               for _, kind, text in w.notified)
+    assert any("deal was not updated" in alert for alert in w.bot.alerts)
+
+
+def test_updates_goes_quiet_and_still_answers(w):
+    dialogue = dialogue_for(w.flow)
+    warmup.process(dialogue.id, tap("waq:go:@updates", message_id="wamid.A"))
+    assert body_of(last(w.bot)) == node_text(w.flow, "updates_done")
+    dialogue.refresh_from_db()
+    assert dialogue.state == WaqDialogue.STATE_QUIET and dialogue.updates_opt_in_at
+    warmup.process(dialogue.id, tap("waq:go:why", message_id="wamid.B"))
+    assert body_of(last(w.bot)) == node_text(w.flow, "why")
+
+
+@pytest.mark.parametrize("message", [tap("waq:go:@stop"), text_message(" Stop "), text_message("UNSUBSCRIBE")])
+def test_stop_opts_out_and_answers_once(w, message):
+    dialogue = dialogue_for(w.flow)
+    assert warmup.process(dialogue.id, message) == "stopped (sent)"
+    assert body_of(last(w.bot)) == node_text(w.flow, "stop_done")
+    phone = WaqPhone.objects.get(phone=CUSTOMER)
+    assert phone.opted_out and phone.opt_out_reason == "stop"
+    assert WaqEvent.objects.filter(kind=WaqEvent.KIND_STOP).count() == 1
+    assert state(dialogue) == WaqDialogue.STATE_STOPPED
+    assert "AI: клиент попросил больше не писать" in comments_of(w.bot)
+    assert warmup.process(dialogue.id, text_message("hi", "wamid.after")) == "silent: stopped"
+    assert len(payloads(w.bot)) == 1
+
+
+def test_stop_with_an_empty_node_text_uses_reply_stop(w):
+    w.flow.warmup_script["nodes"]["stop_done"]["text"] = ""
+    w.flow.save()
+    dialogue = dialogue_for(w.flow)
+    warmup.process(dialogue.id, tap("waq:go:@stop"))
+    assert body_of(last(w.bot)) == "FLOW-STOP"
+
+
+def test_other_coast_sends_the_other_resort(w):
+    dialogue = dialogue_for(w.flow, homes_shown=["salalah-10~0"], communities_shown=["hawana-salalah"])
+    warmup.process(dialogue.id, tap("waq:go:@other_coast"))
+    interactive = last(w.bot)["interactive"]
+    assert interactive["type"] == "carousel"
+    assert "*Jebel Sifah*" in interactive["body"]["text"]
+    assert len(interactive["action"]["cards"]) == 5
+    dialogue.refresh_from_db()
+    assert dialogue.communities_shown == ["hawana-salalah", "jebel-sifah"]
+    assert len(dialogue.homes_shown) == 6
+
+
+def test_other_coast_without_homes_holds_and_notifies(w):
+    stock = fresh_stock()
+    for home in stock["homes"]:
+        if home["community"] == "jebel-sifah":
+            home["available"] = False
+    w.flow.warmup_homes = stock
+    w.flow.save()
+    dialogue = dialogue_for(w.flow)
+    warmup.process(dialogue.id, tap("waq:go:@other_coast"))
+    assert body_of(last(w.bot)) == node_text(w.flow, "holding")
+    assert any(warmup.NOTICE_NO_OTHER_COAST in text for _, _k, text in w.notified)
+
+
+def test_human_answers_then_the_bot_is_out(w, django_capture_on_commit_callbacks):
+    dialogue = dialogue_for(w.flow)
+    w.flow.warmup_llm_enabled = False
+    w.flow.save()
+    with django_capture_on_commit_callbacks(execute=True):
+        warmup.process(dialogue.id, text_message("What about parking?", "wamid.Q"))
+    warmup.process(dialogue.id, tap("waq:go:@human", message_id="wamid.H"))
+    assert body_of(last(w.bot)) == node_text(w.flow, "human_done")
+    assert state(dialogue) == WaqDialogue.STATE_HUMAN
+    human = [text for _, kind, text in w.notified if kind == notify.KIND_HUMAN]
+    assert human and "What about parking?" in human[0]
+    assert w.flow.warmup_script["openline_notes"]["human"] in [e["args"][2] for e in w.bot.open_line]
+    count = len(payloads(w.bot))
+    assert warmup.process(dialogue.id, text_message("hello", "wamid.later")) == "silent: human"
+    assert len(payloads(w.bot)) == count
+
+
+def test_repeated_yes_and_no_after_qualification(w):
+    dialogue = dialogue_for(w.flow)
+    assert warmup.process(dialogue.id, {"id": "wamid.Y2", "type": "button", "payload": "waq:yes", "text": "x"}) == (
+        "repeated yes"
+    )
+    assert warmup.process(dialogue.id, {"id": "wamid.N2", "type": "button", "payload": "waq:no", "text": "x"}) == (
+        "no after qualification"
+    )
+    assert payloads(w.bot) == []
+    assert warmup.COMMENT_NO_AFTER_QUAL in comments_of(w.bot)
+    assert any(warmup.COMMENT_NO_AFTER_QUAL in text for _, _k, text in w.notified)
+
+
+@pytest.mark.parametrize("mtype", ["image", "voice", "sticker", "location"])
+def test_media_goes_to_a_person(w, mtype):
+    dialogue = dialogue_for(w.flow)
+    assert warmup.process(dialogue.id, {"id": f"wamid.M{mtype}", "type": mtype}) == "media"
+    assert payloads(w.bot) == []
+    assert comments_of(w.bot) == [warmup.COMMENT_MEDIA]
+    assert len([n for n in w.notified if warmup.COMMENT_MEDIA in n[2]]) == 1
+
+
+# ------------------------------------------------------------- plan and booking
+
+
+def test_pdf_button_sends_the_plan_as_a_jpeg_image_then_the_plan_node(w):
+    dialogue = dialogue_for(w.flow)
+    warmup.process(dialogue.id, tap("waq:pdf:salalah-10~2"))
+    image, node = payloads(w.bot)
+    assert image["type"] == "image" and image["image"]["id"] == "media-id-1"
+    assert image["image"]["caption"].startswith("One-bedroom twin villa · Lubana Island")
+    assert w.uploads.seen == ["https://muriya.photon.estate/muriya-assets/salalah/plan-10.webp"]
+    assert body_of(node) == node_text(w.flow, "plan")
+
+
+def test_pdf_link_goes_as_a_document(w):
+    stock = fresh_stock()
+    stock["homes"][1]["pdf"] = "https://muriya.photon.estate/offer.pdf"
+    w.flow.warmup_homes = stock
+    w.flow.save()
+    dialogue = dialogue_for(w.flow)
+    warmup.process(dialogue.id, tap("waq:pdf:salalah-10"))
+    document = payloads(w.bot)[0]
+    assert document["type"] == "document"
+    assert document["document"]["link"] == "https://muriya.photon.estate/offer.pdf"
+    assert document["document"]["filename"] == "One-bedroom twin villa.pdf"
+    assert w.uploads.seen == []
+
+
+def test_failed_upload_or_no_plan_sends_only_the_text(w):
+    w.uploads.answer = None
+    dialogue = dialogue_for(w.flow)
+    warmup.process(dialogue.id, tap("waq:pdf:salalah-02", message_id="wamid.A"))
+    assert [p["type"] for p in payloads(w.bot)] == ["interactive"]
+    warmup.process(dialogue.id, tap("waq:pdf:sifah-raya", message_id="wamid.B"))  # no plan on the site
+    assert [p["type"] for p in payloads(w.bot)] == ["interactive", "interactive"]
+    assert body_of(last(w.bot)) == node_text(w.flow, "plan")
+
+
+def test_plan_missing_node_when_there_is_nothing_to_send(w):
+    w.flow.warmup_script["nodes"]["plan_missing"] = {"text": "NO-PLAN {home_label}", "buttons": []}
+    w.flow.save()
+    dialogue = dialogue_for(w.flow)
+    warmup.process(dialogue.id, tap("waq:pdf:sifah-raya"))
+    assert body_of(last(w.bot)) == "NO-PLAN Single-storey villa on golf or park · Raya"
+
+
+def test_book_a_call_on_a_card_keeps_the_card(w):
+    dialogue = dialogue_for(w.flow)
+    warmup.process(dialogue.id, tap("waq:book:salalah-06~1", message_id="wamid.A"))
+    assert body_of(last(w.bot)) == node_text(
+        w.flow, "card_call_fallback", home_label="Three-bedroom villa, single storey · Lubana Island"
+    )
+    warmup.process(dialogue.id, tap("waq:go:@slot:0", message_id="wamid.B"))
+    dialogue.refresh_from_db()
+    assert dialogue.booking == {"slot": "Tomorrow morning", "home": "Three-bedroom villa, single storey"}
+
+
+# ------------------------------------------------------------- send conditions
+
+
+def test_closed_window_sends_nothing(w):
+    dialogue = dialogue_for(w.flow)
+    WaqDialogue.objects.filter(pk=dialogue.pk).update(last_inbound_at=timezone.now() - timedelta(hours=23, minutes=56))
+    assert warmup.bridge(dialogue.id) == warmup.BLOCKED
+    assert payloads(w.bot) == []
+    assert WaqEvent.objects.filter(kind=WaqEvent.KIND_WARMUP, data__reason="24 h window closed").exists()
+
+
+def test_manual_stop_warmup_off_stop_list_and_test_numbers_block(w):
+    dialogue = dialogue_for(w.flow)
+    for change, reason in (
+        ({"enabled": False}, "manual stop"),
+        ({"warmup_enabled": False}, "warmup off"),
+        ({"test_phones": CUSTOMER_2}, "not a test number"),
+    ):
+        type(w.flow).objects.filter(pk=w.flow.pk).update(**change)
+        assert warmup.send_node(dialogue.id, "why").detail == reason
+        type(w.flow).objects.filter(pk=w.flow.pk).update(enabled=True, warmup_enabled=True, test_phones="")
+    WaqPhone.objects.create(phone=CUSTOMER, opted_out=True)
+    assert warmup.send_node(dialogue.id, "why").detail == "stop list"
+    assert payloads(w.bot) == []
+
+
+def test_operator_state_blocks_every_send(w):
+    dialogue = dialogue_for(w.flow, state=WaqDialogue.STATE_OPERATOR)
+    assert warmup.process(dialogue.id, tap("waq:go:why")) == "silent: operator"
+    assert warmup.bridge(dialogue.id) == warmup.BLOCKED
+    assert payloads(w.bot) == []
+
+
+def test_a_script_broken_from_the_shell_is_caught_before_sending(w):
+    script = copy.deepcopy(w.flow.warmup_script)
+    del script["nodes"]["bot"]
+    type(w.flow).objects.filter(pk=w.flow.pk).update(warmup_script=script)
+    dialogue = dialogue_for(w.flow)
+    assert warmup.process(dialogue.id, tap("waq:go:why")) == warmup.MISCONFIGURED
+    assert payloads(w.bot) == []
+    event = WaqEvent.objects.get(kind=WaqEvent.KIND_MISCONFIGURED)
+    assert "nodes.bot" in event.data["detail"]
+    assert any(kind == notify.KIND_WARMUP for _, kind, _t in w.notified)
+    assert any("warmup message not sent" in alert for alert in w.bot.alerts)
+
+
+def test_graph_error_is_recorded_not_retried(w):
+    w.bot.graph.error = "boom"
+    dialogue = dialogue_for(w.flow)
+    assert warmup.process(dialogue.id, tap("waq:go:why")) == warmup.FAILED
+    assert len(w.bot.graph.calls) == 1
+    assert WaqEvent.objects.filter(kind=WaqEvent.KIND_REPLY_ERROR).exists()
+    assert any("send failed" in alert for alert in w.bot.alerts)
+    assert w.bot.open_line == []
+
+
+# ------------------------------------------------------------------- free text
+
+
+@pytest.fixture()
+def model(monkeypatch):
+    seen = []
+
+    def fake(facts, past, question, lead):
+        seen.append({"facts": facts, "past": past, "question": question, "prompt": agent.build_prompt(facts, past, question, lead)})
+        if isinstance(fake.answer, Exception):
+            raise fake.answer
+        return {"action": "answer", "text": "", "when": "", "reason": "", **fake.answer}
+
+    fake.answer = {"action": "answer", "text": "Prices include 5% VAT."}
+    fake.seen = seen
+    monkeypatch.setattr(agent, "reply", fake)
+    return fake
+
+
+@pytest.fixture()
+def llm_on(w, model):
+    w.flow.warmup_llm_enabled = True
+    w.flow.save()
+    w.model = model
+    return w
+
+
+def test_llm_answer_with_buttons_and_disclosure_only_on_the_first(llm_on):
+    w = llm_on
+    w.flow.warmup_disclosure = "DISCLOSURE"
+    w.flow.save()
+    dialogue = dialogue_for(w.flow)
+    assert warmup.process(dialogue.id, text_message("Is VAT included?", "wamid.1")) == "answered (sent)"
+    payload = last(w.bot)
+    assert body_of(payload) == "Prices include 5% VAT.\n\nDISCLOSURE"
+    assert [b["reply"]["title"] for b in payload["interactive"]["action"]["buttons"]] == [
+        "Choose call time",
+        "Not ready yet",
+    ]
+    assert button_ids(payload) == ["waq:go:@call", "waq:go:notready"]
+    warmup.process(dialogue.id, text_message("And the service charge?", "wamid.2"))
+    assert body_of(last(w.bot)) == "Prices include 5% VAT."
+    dialogue.refresh_from_db()
+    assert dialogue.llm_answers == 2 and dialogue.disclosed_at
+    assert w.model.seen[0]["facts"] == "FACTS: test facts"
+
+
+def test_the_model_never_sees_the_number_or_the_name(llm_on, django_capture_on_commit_callbacks):
+    w = llm_on
+    dialogue = dialogue_for(w.flow)
+    lead = dialogue.lead
+    with django_capture_on_commit_callbacks(execute=True):
+        warmup.process(dialogue.id, text_message(f"I am Test Person, call me on {CUSTOMER}", "wamid.1"))
+    prompt = w.model.seen[0]["prompt"]
+    assert CUSTOMER not in prompt and CUSTOMER.lstrip("+") not in prompt
+    assert "Test Person" not in prompt and lead.name not in prompt
+    assert "[number]" in prompt and "[name]" in prompt
+
+
+@pytest.mark.parametrize(
+    "answer, node, state_after",
+    [
+        ({"action": "call"}, "call_fallback", WaqDialogue.STATE_ACTIVE),
+        ({"action": "updates"}, "updates_done", WaqDialogue.STATE_QUIET),
+        ({"action": "stop"}, "stop_done", WaqDialogue.STATE_STOPPED),
+        ({"action": "human"}, "human_done", WaqDialogue.STATE_HUMAN),
+        ({"action": "bot"}, "bot", WaqDialogue.STATE_ACTIVE),
+        ({"action": "unsure"}, "holding", WaqDialogue.STATE_ACTIVE),
+    ],
+)
+def test_llm_actions(llm_on, answer, node, state_after):
+    w = llm_on
+    w.model.answer = answer
+    dialogue = dialogue_for(w.flow)
+    warmup.process(dialogue.id, text_message("something", "wamid.1"))
+    assert body_of(last(w.bot)) == node_text(w.flow, node)
+    assert state(dialogue) == state_after
+
+
+def test_llm_book_takes_the_customers_time(llm_on):
+    w = llm_on
+    w.model.answer = {"action": "book", "when": "Thursday 3pm"}
+    dialogue = dialogue_for(w.flow)
+    warmup.process(dialogue.id, text_message("Thursday at 3pm works", "wamid.1"))
+    assert body_of(last(w.bot)) == node_text(w.flow, "booked_slot", slot="Thursday 3pm")
+    assert state(dialogue) == WaqDialogue.STATE_BOOKED
+
+
+@pytest.mark.parametrize(
+    "text, reason",
+    [
+        ("Returns are guaranteed.", "banned word"),
+        ("See https://example.com/x", "link"),
+        ("See www.example.com", "link"),
+        ("Call +44 20 7946 0000", "phone number"),
+        ("x" * 1100, "chars"),
+    ],
+)
+def test_refused_llm_answers_go_to_holding(llm_on, text, reason):
+    w = llm_on
+    w.model.answer = {"action": "answer", "text": text}
+    dialogue = dialogue_for(w.flow)
+    warmup.process(dialogue.id, text_message("question", "wamid.1"))
+    assert body_of(last(w.bot)) == node_text(w.flow, "holding")
+    event = WaqEvent.objects.get(kind=WaqEvent.KIND_LLM_ERROR)
+    assert reason in event.data["error"]
+    assert any(kind == notify.KIND_QUESTION for _, kind, _t in w.notified)
+
+
+def test_site_links_and_prices_pass_the_check(llm_on):
+    flow = llm_on.flow
+    assert agent.check_answer("From $169,983 (OMR 65,378), see https://muriya.photon.estate/jebel-sifah", flow) == ""
+    assert agent.check_answer("10% down, 12 quarterly instalments of 7.5% (2,000+ homes).", flow) == ""
+
+
+def test_llm_unavailable_holds_and_alerts(llm_on):
+    w = llm_on
+    w.model.answer = agent.AgentUnavailable("down", kind="timeout")
+    dialogue = dialogue_for(w.flow)
+    warmup.process(dialogue.id, text_message("question", "wamid.1"))
+    assert body_of(last(w.bot)) == node_text(w.flow, "holding")
+    assert WaqEvent.objects.get(kind=WaqEvent.KIND_LLM_ERROR).data["error_kind"] == "timeout"
+    assert any("LLM unavailable" in alert for alert in w.bot.alerts)
+
+
+def test_llm_off_holds_once_and_always_notifies(w):
+    dialogue = dialogue_for(w.flow)
+    warmup.process(dialogue.id, text_message("first question", "wamid.1"))
+    warmup.process(dialogue.id, text_message("second question", "wamid.2"))
+    assert [body_of(p) for p in payloads(w.bot)] == [node_text(w.flow, "holding")]
+    questions = [text for _, kind, text in w.notified if kind == notify.KIND_QUESTION]
+    assert len(questions) == 2 and "second question" in questions[1]
+
+
+@pytest.mark.parametrize("question", ["Are you a bot?", "is this AI", "Am I talking to a real person?", "ты бот?"])
+def test_bot_question_without_the_llm_gets_the_honest_node(w, question):
+    dialogue = dialogue_for(w.flow)
+    warmup.process(dialogue.id, text_message(question, "wamid.1"))
+    assert body_of(last(w.bot)) == node_text(w.flow, "bot")
+
+
+def test_agent_reply_parses_structured_output(settings, monkeypatch):
+    """The real agent.reply with a fake SDK client: request shape and parsing."""
+    import anthropic
+
+    settings.ANTHROPIC_API_KEY = "test-key"
+    captured = {}
+
+    class Block:
+        type = "text"
+        text = json.dumps({"action": "answer", "text": "Hi", "when": "", "reason": "facts"})
+
+    class Response:
+        stop_reason = "end_turn"
+        content = [Block()]
+
+    class Messages:
+        def create(self, **kwargs):
+            captured.update(kwargs)
+            return Response()
+
+    class Client:
+        def __init__(self, **kwargs):
+            captured["client"] = kwargs
+            self.messages = Messages()
+
+    monkeypatch.setattr(anthropic, "Anthropic", Client)
+    lead = WaqLead(phone=CUSTOMER, name="Test Person")
+    result = agent.reply("FACTS", [("customer", "hello")], "question", lead)
+    assert result == {"action": "answer", "text": "Hi", "when": "", "reason": "facts"}
+    assert captured["client"]["max_retries"] == 1 and captured["client"]["timeout"] == agent.REQUEST_TIMEOUT_SECONDS
+    assert captured["output_config"]["format"]["schema"] == agent.OUTPUT_SCHEMA
+    assert "never claim to be a human" in captured["system"].lower()
+    with pytest.raises(agent.AgentUnavailable):
+        agent.reply("", [], "q", lead)
+
+
+# ---------------------------------------------------------------------- nudge
+
+
+def test_nudge_once_inside_its_window_and_only_to_the_silent(w):
+    now = timezone.now()
+    due = dialogue_for(w.flow, last_inbound_at=now - timedelta(minutes=1300))
+    early = dialogue_for(w.flow, phone="+15550100003", last_inbound_at=now - timedelta(minutes=1200))
+    late = dialogue_for(w.flow, phone="+15550100004", last_inbound_at=now - timedelta(minutes=1360))
+    wrote = dialogue_for(w.flow, phone="+15550100005", last_inbound_at=now - timedelta(minutes=1300), inbound_count=1)
+    tasks.run_schedule()
+    assert [p["to"] for p in payloads(w.bot)] == [CUSTOMER.lstrip("+")]
+    assert body_of(last(w.bot)) == node_text(w.flow, "nudge")
+    assert button_ids(last(w.bot)) == ["waq:go:guide", "waq:go:@updates", "waq:go:@stop"]
+    tasks.run_schedule()
+    assert len(payloads(w.bot)) == 1
+    for dialogue in (early, late, wrote):
+        dialogue.refresh_from_db()
+        assert dialogue.nudge_sent_at is None
+    due.refresh_from_db()
+    assert due.nudge_sent_at is not None
+
+
+def test_failed_nudge_is_never_repeated(w):
+    w.bot.graph.error = "boom"
+    dialogue_for(w.flow, last_inbound_at=timezone.now() - timedelta(minutes=1300))
+    tasks.run_schedule()
+    tasks.run_schedule()
+    assert len(w.bot.graph.calls) == 1
+
+
+def test_old_dialogues_are_closed(w):
+    old = dialogue_for(w.flow, started_at=timezone.now() - timedelta(days=8))
+    young = dialogue_for(w.flow, phone=CUSTOMER_2, started_at=timezone.now() - timedelta(days=6))
+    tasks.run_schedule()
+    assert state(old) == WaqDialogue.STATE_CLOSED and state(young) == WaqDialogue.STATE_ACTIVE
+
+
+# ----------------------------------------------------------------------- hooks
+
+
+def inbound_value(message):
+    return {"messages": [{"from": CUSTOMER.lstrip("+"), "timestamp": str(int(timezone.now().timestamp())), **message}]}
+
+
+def test_hook_routes_an_unmatched_message_to_the_dialogue(w):
+    dialogue = dialogue_for(w.flow)
+    value = inbound_value({"id": "wamid.H1", "type": "interactive",
+                           "interactive": {"type": "button_reply", "button_reply": {"id": "waq:go:why", "title": "Why"}}})
+    assert hooks.handle_inbound_value(value, w.bot.cfg.phone) == ["dialogue"]
+    name, kwargs = w.queued[-1]
+    assert name == "process_dialogue"
+    assert kwargs["args"][0] == dialogue.id and kwargs["args"][1]["payload"] == "waq:go:why"
+    assert kwargs["argsrepr"] == "(redacted)"
+
+
+def test_hook_new_lead_waiting_on_a_template_wins(w, monkeypatch):
+    replies = []
+    monkeypatch.setattr(tasks.process_reply, "apply_async", lambda *a, **kw: replies.append(kw))
+    dialogue_for(w.flow)
+    waiting_lead(phone=CUSTOMER)
+    assert hooks.handle_inbound_value(inbound_value({"id": "wamid.H2", "type": "text", "text": {"body": "hi"}}),
+                                      w.bot.cfg.phone) == ["queued"]
+    assert len(replies) == 1 and not [q for q in w.queued if q[0] == "process_dialogue"]
+
+
+def test_hook_prefers_the_dialogue_whose_message_was_quoted(w):
+    older = dialogue_for(w.flow, started_at=timezone.now() - timedelta(days=2))
+    newer = dialogue_for(w.flow, started_at=timezone.now() - timedelta(hours=1))
+    WaqMessage.objects.create(lead=older.lead, direction="out", kind=WaqMessage.KIND_DIALOGUE, wamid="wamid.OUT-OLD")
+    value = inbound_value({"id": "wamid.H3", "type": "text", "text": {"body": "hi"}, "context": {"id": "wamid.OUT-OLD"}})
+    hooks.handle_inbound_value(value, w.bot.cfg.phone)
+    assert w.queued[-1][1]["args"][0] == older.id
+    hooks.handle_inbound_value(inbound_value({"id": "wamid.H4", "type": "text", "text": {"body": "hi"}}), w.bot.cfg.phone)
+    assert w.queued[-1][1]["args"][0] == newer.id
+
+
+def test_hook_repeated_yes_on_the_template_reaches_the_dialogue(w):
+    dialogue = dialogue_for(w.flow)
+    WaqLead.objects.filter(pk=dialogue.lead_id).update(confirmation_wamid="wamid.TPL")
+    value = inbound_value({"id": "wamid.H5", "type": "button", "button": {"payload": "waq:yes", "text": "Yes"},
+                           "context": {"id": "wamid.TPL"}})
+    assert hooks.handle_inbound_value(value, w.bot.cfg.phone) == ["dialogue"]
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"state": WaqDialogue.STATE_BOOKED},
+        {"state": WaqDialogue.STATE_OPERATOR},
+        {"started_at": timezone.now() - timedelta(days=8)},
+    ],
+)
+def test_hook_skips_closed_and_old_dialogues(w, fields):
+    dialogue_for(w.flow, **fields)
+    assert hooks.handle_inbound_value(inbound_value({"id": "wamid.H6", "type": "text", "text": {"body": "x"}}),
+                                      w.bot.cfg.phone) == ["not ours"]
+
+
+def test_hook_skips_a_flow_with_warmup_off(w):
+    dialogue_for(w.flow)
+    type(w.flow).objects.filter(pk=w.flow.pk).update(warmup_enabled=False)
+    assert hooks.handle_inbound_value(inbound_value({"id": "wamid.H7", "type": "text", "text": {"body": "x"}}),
+                                      w.bot.cfg.phone) == ["not ours"]
+
+
+def test_hook_never_raises(w, monkeypatch):
+    dialogue_for(w.flow)
+
+    def boom(*a, **kw):
+        raise RuntimeError("broker down")
+
+    monkeypatch.setattr(tasks.process_dialogue, "apply_async", boom)
+    assert hooks.handle_inbound_value(inbound_value({"id": "wamid.H8", "type": "text", "text": {"body": "x"}}),
+                                      w.bot.cfg.phone) == ["error"]
+
+
+def test_slim_message_reads_a_form_answer():
+    response = {"flow_token": "waq:5", "date": "2026-12-11"}
+    message = {"id": "wamid.F", "type": "interactive", "timestamp": "1",
+               "interactive": {"type": "nfm_reply", "nfm_reply": {"response_json": json.dumps(response), "body": "Sent"}}}
+    slim = hooks.slim_message(message)
+    assert slim["payload"] == "waq:form" and slim["form"] == response and slim["text"] == hooks.FORM_TEXT
+    message["interactive"]["nfm_reply"]["response_json"] = "{bad"
+    assert hooks.slim_message(message)["form"] == {}
+
+
+# -------------------------------------------------------------------- operator
+
+
+def test_operator_message_takes_over(w):
+    dialogue = dialogue_for(w.flow)
+    assert hooks.handle_operator_message(chat=CUSTOMER.lstrip("+"), bitrix_user_id="12", has_content=True) == "operator"
+    dialogue.refresh_from_db()
+    assert dialogue.state == WaqDialogue.STATE_OPERATOR and dialogue.operator_at
+    assert WaqEvent.objects.get(kind=WaqEvent.KIND_OPERATOR).data["bitrix_user_id"] == "12"
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"bitrix_user_id": "77", "has_content": True},  # a robot from the ignore list
+        {"bitrix_user_id": "12", "has_content": False},  # empty
+        {"bitrix_user_id": "12", "has_content": True, "command": "#wa_block"},
+        {"bitrix_user_id": "12", "has_content": True, "command": "#WA_UNBLOCK"},
+    ],
+)
+def test_not_a_takeover(w, kwargs):
+    w.flow.warmup_operator_ignore_ids = "5, 77"
+    w.flow.save()
+    dialogue = dialogue_for(w.flow)
+    hooks.handle_operator_message(chat=CUSTOMER, **kwargs)
+    assert state(dialogue) == WaqDialogue.STATE_ACTIVE
+
+
+def test_operator_hook_never_raises_and_ignores_unknown_numbers(w, monkeypatch):
+    assert hooks.handle_operator_message(chat="", bitrix_user_id="1") == "no phone"
+    assert hooks.handle_operator_message(chat="15559999999", bitrix_user_id="1") == "no dialogue"
+    monkeypatch.setattr(WaqDialogue.objects, "filter", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("db")))
+    assert hooks.handle_operator_message(chat=CUSTOMER, bitrix_user_id="1") == "error"
+
+
+def test_operator_worker_side(w):
+    dialogue = dialogue_for(w.flow)
+    assert warmup.operator_takeover([dialogue.id]) == 1
+    assert state(dialogue) == WaqDialogue.STATE_OPERATOR
+
+
+def test_open_line_lines_of_the_bot_go_as_the_customer_side(w):
+    """The bot's lines reach the open line through imconnector.send.messages
+    (bitrix tasks.send_messages), never as an operator message: they cannot
+    trigger ONIMCONNECTORMESSAGEADD and the takeover."""
+    dialogue = dialogue_for(w.flow)
+    warmup.process(dialogue.id, tap("waq:go:why"))
+    entry = w.bot.open_line[-1]
+    assert entry["kwargs"] == {"manager_id": 0}
+    assert state(dialogue) == WaqDialogue.STATE_ACTIVE
+
+
+# ------------------------------------------------------------ journal, transcript
+
+
+def test_journal_and_transcript_show_the_dialogue(w, django_capture_on_commit_callbacks):
+    dialogue = dialogue_for(w.flow)
+    with django_capture_on_commit_callbacks(execute=True):
+        warmup.process(dialogue.id, tap("waq:go:why", "Why Oman & rentals", "wamid.J1"))
+    rows = list(WaqMessage.objects.filter(lead=dialogue.lead).order_by("id"))
+    assert [(r.direction, r.kind, r.msg_type) for r in rows] == [
+        ("in", WaqMessage.KIND_INBOUND, "interactive"),
+        ("out", WaqMessage.KIND_DIALOGUE, "interactive"),
+    ]
+    assert rows[1].text.endswith("[Payment & buying] [Choose call time] [Not ready yet]")
+    text = transcript.render(rows)
+    assert "Бот → клиенту, прогрев" in text and "Клиент, кнопка\nWhy Oman & rentals" in text
+
+
+def test_record_dialogue_never_raises():
+    journal.record_dialogue(None, "x", "wamid.none", "text")
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("Hello, I am the manager", {"has_content": True, "command": ""}),
+        ("#wa_block", {"has_content": True, "command": "#wa_block"}),
+    ],
+)
+def test_bitrix_operator_event_calls_the_hook(w, monkeypatch, text, expected):
+    """separator/bitrix/utils.py, ONIMCONNECTORMESSAGEADD on a waba connector:
+    the waq hook gets the customer's number, the Bitrix user and the content."""
+    from separator.bitrix import utils as bitrix_utils
+    from separator.bitrix.models import AppInstance
+
+    line = w.bot.cfg.phone.line
+    appinstance = AppInstance.objects.create(portal=line.portal, auth_status="L", application_token="test-token-1")
+    calls = []
+    monkeypatch.setattr(bitrix_utils.waq_hooks, "handle_operator_message", lambda **kw: calls.append(kw))
+    monkeypatch.setattr(bitrix_utils.attribution_hooks, "handle_outbound_bitrix_message", lambda **kw: None)
+    monkeypatch.setattr(bitrix_utils.attribution_hooks, "handle_outbound_sent", lambda **kw: None)
+    monkeypatch.setattr(bitrix_utils.waba, "send_message_from_phone", lambda phone, message: {"messages": [{"id": "w"}]})
+    monkeypatch.setattr(bitrix_utils, "send_delivery_status", lambda *a, **kw: None)
+    monkeypatch.setattr(bitrix_utils, "parse_block_command", lambda *a, **kw: {"ok": True})
+    monkeypatch.setattr(bitrix_utils, "handle_waba_send_error", lambda *a, **kw: False)
+    data = {
+        "event": "ONIMCONNECTORMESSAGEADD",
+        "auth[user_id]": "12",
+        "auth[application_token]": "test-token-1",
+        "data[CONNECTOR]": line.connector.code,
+        "data[LINE]": line.line_id,
+        "data[MESSAGES][0][im][message_id]": "501",
+        "data[MESSAGES][0][im][chat_id]": "601",
+        "data[MESSAGES][0][chat][id]": CUSTOMER.lstrip("+"),
+        "data[MESSAGES][0][message][text]": text,
+    }
+    bitrix_utils.event_processor.run(data)
+    assert calls == [{"chat": CUSTOMER.lstrip("+"), "bitrix_user_id": "12", **expected}]
+
+
+# ----------------------------------------------------------------------- media
+
+
+def webp_bytes():
+    import io
+
+    from PIL import Image
+
+    out = io.BytesIO()
+    Image.new("RGBA", (4, 3), (10, 20, 30, 128)).save(out, format="WEBP")
+    return out.getvalue()
+
+
+class FakeDownload:
+    def __init__(self, data, status=200):
+        self.data, self.status_code = data, status
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def iter_content(self, size):
+        for start in range(0, len(self.data), size):
+            yield self.data[start:start + size]
+
+
+def test_media_converts_webp_to_jpeg_uploads_once_and_caches(bot, monkeypatch):
+    from separator.waba import utils as waba_utils
+    from separator.waq import media
+    from separator.waq.models import WaqMediaCache
+
+    downloads, uploads = [], []
+    monkeypatch.setattr(media.requests, "get", lambda url, **kw: downloads.append((url, kw)) or FakeDownload(webp_bytes()))
+
+    def fake_call_api(waba=None, endpoint=None, method="get", files=None, data=None, **kw):
+        uploads.append({"endpoint": endpoint, "files": files, "data": data})
+        return {"id": "media-77"}
+
+    monkeypatch.setattr(waba_utils, "call_api", fake_call_api)
+    phone = bot.cfg.phone
+    url = "https://muriya.photon.estate/muriya-assets/salalah/plan-10.webp"
+    assert media.jpeg_media_id(phone, url) == "media-77"
+    assert media.jpeg_media_id(phone, url) == "media-77"
+    assert len(downloads) == 1 and downloads[0][1]["timeout"] == 10
+    assert len(uploads) == 1
+    name, content, mime = uploads[0]["files"]["file"]
+    assert uploads[0]["endpoint"] == "test-phone-id-1/media" and mime == "image/jpeg" and name == "plan-10.jpg"
+    assert content[:3] == b"\xff\xd8\xff"  # JPEG
+    assert uploads[0]["data"]["messaging_product"] == "whatsapp"
+    assert WaqMediaCache.objects.get().media_id == "media-77"
+    # Older than 25 days: uploaded again.
+    WaqMediaCache.objects.update(uploaded_at=timezone.now() - timedelta(days=26))
+    media.jpeg_media_id(phone, url)
+    assert len(uploads) == 2
+
+
+@pytest.mark.parametrize("failure", ["status", "too_big", "not_an_image", "upload"])
+def test_media_failures_give_no_image(bot, monkeypatch, failure):
+    from separator.waba import utils as waba_utils
+    from separator.waq import media
+
+    data = {"status": webp_bytes(), "too_big": b"x" * (media.MAX_BYTES + 1), "not_an_image": b"nope",
+            "upload": webp_bytes()}[failure]
+    monkeypatch.setattr(media.requests, "get",
+                        lambda url, **kw: FakeDownload(data, 404 if failure == "status" else 200))
+
+    def fake_call_api(**kw):
+        raise Exception({"error": "bad"})
+
+    monkeypatch.setattr(waba_utils, "call_api", fake_call_api)
+    assert media.jpeg_media_id(bot.cfg.phone, "https://example.test/a.webp") is None
+
+
+def test_media_download_through_the_real_requests_is_blocked_and_caught(bot):
+    from separator.waq import media
+
+    assert media.jpeg_media_id(bot.cfg.phone, "https://example.test/a.webp") is None

@@ -1,0 +1,377 @@
+"""The warmup script of a flow (WaqFlow.warmup_script): validation and rendering.
+
+The fork is public: every text and button title a customer sees lives in the
+script (the database), never here. This module only knows the SHAPE of the
+script - which nodes must exist, Meta's limits, which placeholders exist - and
+how to fill the placeholders.
+
+Shape (see the spec, addendum A/B/E):
+
+    {"bridge_delay_seconds": 7,
+     "carousel": {"caption", "other_coast_caption", "single_caption",
+                  "card_body_from", "card_body_exact", "handover_ready",
+                  "handover_months", "resort_names", "card_overrides",
+                  "button_pdf", "button_call", "max_cards"},
+     "nodes": {"<id>": {"text", "buttons": [{"title", "go"}], "flow_cta", "fallback"}},
+     "openline_notes": {"start", "booked", "human", "stopped", "operator", "fallback"},
+     "form_fields": {"day": "<form key>", "time": "<form key>", "format": "<form key>"},
+     "tz_label": "{city} ...",
+     "flow_data": {"<form data key>": "text with {tz} {min_date} {max_date}" | list | number}}
+
+Keys starting with "_" are comments; a node with "_draft": true is treated as
+absent. Validation runs when the flow is saved (WaqFlow.clean) AND right before
+every send (the script may have been changed from a shell).
+"""
+
+import re
+
+REQUIRED_NODES = (
+    "bridge",
+    "nudge",
+    "plan",
+    "call",
+    "card_call",
+    "booked",
+    "booked_slot",
+    "updates_done",
+    "stop_done",
+    "holding",
+    "bot",
+    "human_done",
+)
+# An empty text is allowed here: the flow's reply_stop is sent instead.
+EMPTY_TEXT_ALLOWED = ("stop_done",)
+
+ACTION_CALL = "@call"
+ACTION_UPDATES = "@updates"
+ACTION_STOP = "@stop"
+ACTION_OTHER_COAST = "@other_coast"
+ACTION_HUMAN = "@human"
+ACTION_SLOT = "@slot"
+ACTIONS = (ACTION_CALL, ACTION_UPDATES, ACTION_STOP, ACTION_OTHER_COAST, ACTION_HUMAN, ACTION_SLOT)
+
+# Meta Cloud API limits.
+BUTTON_TITLE_MAX = 20
+BUTTONS_MAX = 3
+BODY_MAX = 1024
+CARD_BODY_MAX = 160
+CARD_NEWLINES_MAX = 2
+FLOW_CTA_MAX = 30
+BUTTON_ID_MAX = 256
+CARDS_MIN = 2
+CARDS_MAX = 10
+BRIDGE_DELAY_MAX = 300
+
+# Button ids (what Meta echoes back in button_reply.id).
+GO_PREFIX = "waq:go:"
+PDF_PREFIX = "waq:pdf:"
+BOOK_PREFIX = "waq:book:"
+FORM_PAYLOAD = "waq:form"
+
+CARD_FIELDS = ("title", "resort_short", "bua", "garden_or_plot", "handover_short", "usd", "omr")
+NODE_PLACEHOLDERS = frozenset(
+    CARD_FIELDS + ("tz", "home_label", "other_resort", "day", "time", "format", "slot", "summary")
+)
+CAROUSEL_TEXTS = (
+    "caption",
+    "other_coast_caption",
+    "single_caption",
+    "card_body_from",
+    "card_body_exact",
+    "handover_ready",
+    "handover_months",
+    "button_pdf",
+    "button_call",
+)
+CAROUSEL_PLACEHOLDERS = {
+    "caption": frozenset(),
+    "other_coast_caption": frozenset({"other_resort"}),
+    "single_caption": frozenset(CARD_FIELDS),
+    "card_body_from": frozenset(CARD_FIELDS),
+    "card_body_exact": frozenset(CARD_FIELDS),
+    "handover_ready": frozenset(),
+    "handover_months": frozenset({"months"}),
+    "button_pdf": frozenset(),
+    "button_call": frozenset(),
+    "home_label": frozenset(CARD_FIELDS),
+}
+OVERRIDE_FIELDS = ("resort_short", "bua", "garden_or_plot")
+NOTE_KEYS = ("start", "booked", "human", "stopped", "operator", "fallback")
+FORM_FIELD_KEYS = ("day", "time", "format")
+TOP_LEVEL_KEYS = (
+    "bridge_delay_seconds",
+    "carousel",
+    "nodes",
+    "openline_notes",
+    "form_fields",
+    "tz_label",
+    "flow_data",
+)
+FLOW_DATA_PLACEHOLDERS = frozenset({"tz", "min_date", "max_date"})
+
+DEFAULT_BRIDGE_DELAY = 7
+DEFAULT_HOME_LABEL = "{title} · {resort_short}"
+
+PLACEHOLDER_RE = re.compile(r"\{([a-z_]+)\}")
+
+
+class Misconfigured(Exception):
+    """The script (or the stock) cannot produce this message: nothing is sent."""
+
+
+def is_comment(key):
+    return str(key).startswith("_")
+
+
+def nodes(script):
+    """The usable nodes: comments and drafts left out."""
+    raw = (script or {}).get("nodes") if isinstance(script, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        key: value
+        for key, value in raw.items()
+        if not is_comment(key) and isinstance(value, dict) and not value.get("_draft")
+    }
+
+
+def carousel(script):
+    value = (script or {}).get("carousel") if isinstance(script, dict) else None
+    return value if isinstance(value, dict) else {}
+
+
+def notes(script):
+    value = (script or {}).get("openline_notes") if isinstance(script, dict) else None
+    return value if isinstance(value, dict) else {}
+
+
+def note(script, key):
+    value = notes(script).get(key)
+    return value.strip() if isinstance(value, str) else ""
+
+
+def bridge_delay(script):
+    value = (script or {}).get("bridge_delay_seconds", DEFAULT_BRIDGE_DELAY)
+    return value if isinstance(value, int) and not isinstance(value, bool) else DEFAULT_BRIDGE_DELAY
+
+
+def max_cards(script):
+    value = carousel(script).get("max_cards", CARDS_MAX)
+    if not isinstance(value, int) or isinstance(value, bool):
+        return CARDS_MAX
+    return max(CARDS_MIN, min(CARDS_MAX, value))
+
+
+def placeholders(text):
+    return set(PLACEHOLDER_RE.findall(text or ""))
+
+
+def go_button_id(go, index):
+    """The reply-button id of a node button. @slot buttons carry their index:
+    the title is restored from the node, never from the id."""
+    if go == ACTION_SLOT:
+        return f"{GO_PREFIX}{ACTION_SLOT}:{index}"
+    return f"{GO_PREFIX}{go}"
+
+
+# ------------------------------------------------------------------ validation
+
+
+def _check_text(errors, where, value, limit, allowed, required=True):
+    if not isinstance(value, str):
+        errors.append(f"{where}: must be a text")
+        return
+    if required and not value.strip():
+        errors.append(f"{where}: empty")
+    if len(value) > limit:
+        errors.append(f"{where}: {len(value)} chars, max {limit}")
+    unknown = placeholders(value) - set(allowed)
+    if unknown:
+        errors.append(f"{where}: unknown placeholder(s) {', '.join('{' + name + '}' for name in sorted(unknown))}")
+
+
+def _check_title(errors, where, value):
+    if not isinstance(value, str) or not value.strip():
+        errors.append(f"{where}: button title empty")
+    elif len(value) > BUTTON_TITLE_MAX:
+        errors.append(f"{where}: button title {value!r} is {len(value)} chars, max {BUTTON_TITLE_MAX}")
+
+
+def _validate_carousel(errors, value):
+    if not isinstance(value, dict):
+        errors.append("carousel: missing or not an object")
+        return
+    for key in CAROUSEL_TEXTS:
+        if key not in value:
+            errors.append(f"carousel.{key}: missing")
+            continue
+        if key in ("button_pdf", "button_call"):
+            _check_title(errors, f"carousel.{key}", value[key])
+            continue
+        limit = CARD_BODY_MAX * 2 if key.startswith("card_body") else BODY_MAX
+        _check_text(errors, f"carousel.{key}", value[key], limit, CAROUSEL_PLACEHOLDERS[key])
+        if key.startswith("card_body") and isinstance(value[key], str):
+            if value[key].count("\n") > CARD_NEWLINES_MAX:
+                errors.append(f"carousel.{key}: more than {CARD_NEWLINES_MAX} line breaks")
+    if "home_label" in value:
+        _check_text(errors, "carousel.home_label", value["home_label"], 200, CAROUSEL_PLACEHOLDERS["home_label"])
+    if "max_cards" in value:
+        cards = value["max_cards"]
+        if not isinstance(cards, int) or isinstance(cards, bool) or not CARDS_MIN <= cards <= CARDS_MAX:
+            errors.append(f"carousel.max_cards: must be {CARDS_MIN}..{CARDS_MAX}")
+    names = value.get("resort_names", {})
+    if not isinstance(names, dict) or not all(isinstance(v, str) and v.strip() for v in names.values()):
+        errors.append("carousel.resort_names: must map a community to a non-empty name")
+    overrides = value.get("card_overrides", {})
+    if not isinstance(overrides, dict):
+        errors.append("carousel.card_overrides: must be an object")
+    else:
+        for home_id, fields in overrides.items():
+            if is_comment(home_id):
+                continue
+            if not isinstance(fields, dict):
+                errors.append(f"carousel.card_overrides.{home_id}: must be an object")
+                continue
+            for field, text in fields.items():
+                if is_comment(field):
+                    continue
+                if field not in OVERRIDE_FIELDS:
+                    errors.append(f"carousel.card_overrides.{home_id}.{field}: unknown field")
+                elif not isinstance(text, str):
+                    errors.append(f"carousel.card_overrides.{home_id}.{field}: must be a text")
+
+
+def _validate_node(errors, node_id, node, all_nodes):
+    where = f"nodes.{node_id}"
+    text = node.get("text", "")
+    _check_text(errors, f"{where}.text", text, BODY_MAX, NODE_PLACEHOLDERS, required=node_id not in EMPTY_TEXT_ALLOWED)
+    buttons = node.get("buttons", [])
+    if buttons is None:
+        buttons = []
+    if not isinstance(buttons, list):
+        errors.append(f"{where}.buttons: must be a list")
+        buttons = []
+    if len(buttons) > BUTTONS_MAX:
+        errors.append(f"{where}.buttons: {len(buttons)} buttons, max {BUTTONS_MAX}")
+    for index, button in enumerate(buttons):
+        bwhere = f"{where}.buttons[{index}]"
+        if not isinstance(button, dict):
+            errors.append(f"{bwhere}: must be an object")
+            continue
+        _check_title(errors, bwhere, button.get("title"))
+        go = button.get("go")
+        if not isinstance(go, str) or not go:
+            errors.append(f"{bwhere}: no go")
+        elif go.startswith("@"):
+            if go not in ACTIONS:
+                errors.append(f"{bwhere}: unknown action {go}")
+        elif go not in all_nodes:
+            errors.append(f"{bwhere}: go to a missing node {go!r}")
+        elif len(go_button_id(go, index)) > BUTTON_ID_MAX:
+            errors.append(f"{bwhere}: button id too long")
+    titles = [b.get("title") for b in buttons if isinstance(b, dict)]
+    if len(set(titles)) != len(titles):
+        errors.append(f"{where}.buttons: duplicate titles")
+    if "flow_cta" in node:
+        cta = node.get("flow_cta")
+        if not isinstance(cta, str) or not cta.strip() or len(cta) > FLOW_CTA_MAX:
+            errors.append(f"{where}.flow_cta: 1..{FLOW_CTA_MAX} chars")
+        if buttons:
+            errors.append(f"{where}: a form node has no reply buttons")
+        fallback = node.get("fallback")
+        if not isinstance(fallback, str) or fallback not in all_nodes:
+            errors.append(f"{where}.fallback: must name an existing node")
+        elif "flow_cta" in all_nodes[fallback]:
+            errors.append(f"{where}.fallback: the fallback node must not be a form")
+    elif "fallback" in node:
+        errors.append(f"{where}.fallback: only for a node with flow_cta")
+
+
+def validate(script):
+    """All problems of the script as a list of short English lines ([] = valid)."""
+    errors = []
+    if not isinstance(script, dict):
+        return ["script: must be a JSON object"]
+    for key in script:
+        if not is_comment(key) and key not in TOP_LEVEL_KEYS:
+            errors.append(f"{key}: unknown key")
+    delay = script.get("bridge_delay_seconds", DEFAULT_BRIDGE_DELAY)
+    if not isinstance(delay, int) or isinstance(delay, bool) or not 0 <= delay <= BRIDGE_DELAY_MAX:
+        errors.append(f"bridge_delay_seconds: must be 0..{BRIDGE_DELAY_MAX}")
+    _validate_carousel(errors, script.get("carousel"))
+    if not isinstance(script.get("nodes"), dict):
+        errors.append("nodes: missing or not an object")
+    all_nodes = nodes(script)
+    for node_id in REQUIRED_NODES:
+        if node_id not in all_nodes:
+            errors.append(f"nodes.{node_id}: missing (required)")
+    for node_id, node in all_nodes.items():
+        _validate_node(errors, node_id, node, all_nodes)
+    raw_notes = script.get("openline_notes", {})
+    if not isinstance(raw_notes, dict):
+        errors.append("openline_notes: must be an object")
+    else:
+        for key, value in raw_notes.items():
+            if is_comment(key):
+                continue
+            if key not in NOTE_KEYS:
+                errors.append(f"openline_notes.{key}: unknown key")
+            elif not isinstance(value, str):
+                errors.append(f"openline_notes.{key}: must be a text")
+    form_fields = script.get("form_fields", {})
+    if not isinstance(form_fields, dict) or not all(
+        key in FORM_FIELD_KEYS and isinstance(value, str) and value for key, value in form_fields.items()
+        if not is_comment(key)
+    ):
+        errors.append(f"form_fields: must map {', '.join(FORM_FIELD_KEYS)} to form keys")
+    if "tz_label" in script:
+        label = script["tz_label"]
+        if not isinstance(label, str) or placeholders(label) - {"city"}:
+            errors.append("tz_label: a text with {city} as its only placeholder")
+    flow_data = script.get("flow_data", {})
+    if not isinstance(flow_data, dict):
+        errors.append("flow_data: must be an object")
+    else:
+        for key, value in flow_data.items():
+            if isinstance(value, str) and placeholders(value) - FLOW_DATA_PLACEHOLDERS:
+                errors.append(f"flow_data.{key}: only {{tz}}, {{min_date}}, {{max_date}} may be filled")
+    return errors
+
+
+# ------------------------------------------------------------------- rendering
+
+
+def render(text, values):
+    """Fill {placeholders} from `values`. A placeholder without a value (absent
+    or None) raises Misconfigured: a customer never sees "{day}". An empty
+    string is a value (e.g. no garden)."""
+
+    def fill(match):
+        name = match.group(1)
+        value = values.get(name)
+        if value is None:
+            raise Misconfigured(f"placeholder {{{name}}} has no value")
+        return str(value)
+
+    return PLACEHOLDER_RE.sub(fill, text or "")
+
+
+_EDGE_SEPARATORS = re.compile(r"^(?:\s*·\s*)+|(?:\s*·\s*)+$")
+_EMPTY_SEGMENT = re.compile(r"·\s*·")
+
+
+def tidy_card_line(line):
+    """One line of a card text after the fields were filled: an empty field must
+    not leave a dangling " · " at either end, an empty " ·  · " segment or a
+    double space (e.g. an apartment with no area and no garden: "Ready now")."""
+    previous = None
+    while previous != line:
+        previous = line
+        line = _EMPTY_SEGMENT.sub("·", line)
+    line = re.sub(r" {2,}", " ", line)
+    line = _EDGE_SEPARATORS.sub("", line)
+    return line.strip()
+
+
+def tidy_card_text(text):
+    return "\n".join(tidy_card_line(line) if line.strip() else "" for line in text.split("\n"))

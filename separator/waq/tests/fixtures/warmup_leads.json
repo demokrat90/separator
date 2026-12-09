@@ -1,0 +1,9 @@
+{
+  "_note": "Поля анкет 4 заявок PMax 24553754792 с VPS 09.12.2026 (только чтение), без имени, телефона и меток клика.",
+  "leads": [
+    {"deal_id": 1353, "payload": {"community_slug": "", "property_type": "Apartment or chalet", "request": "", "house_name": "", "lead_source": "muriya_site_home", "form_type": "muriya_site_home", "project": "Muriya homes in Oman", "page_url": "https://muriya.photon.estate/", "lang": "en", "phone_cc": "+44"}},
+    {"deal_id": 1361, "payload": {"community_slug": "jebel-sifah", "property_type": "Unknown", "request": "", "house_name": "", "lead_source": "muriya_site_quiz", "form_type": "muriya_site_quiz", "project": "Jebel Sifah", "page_url": "https://muriya.photon.estate/jebel-sifah?project=golf-lake", "lang": "en", "phone_cc": "+44"}},
+    {"deal_id": 1365, "payload": {"community_slug": "hawana-salalah", "property_type": "Villa", "request": "", "house_name": "", "lead_source": "muriya_site_quiz", "form_type": "muriya_site_quiz", "project": "Hawana Salalah", "page_url": "https://muriya.photon.estate/hawana-salalah#quiz", "lang": "en", "phone_cc": "+39"}},
+    {"deal_id": 1367, "payload": {"community_slug": "jebel-sifah", "property_type": "Villa", "request": "", "house_name": "", "lead_source": "muriya_site_quiz", "form_type": "muriya_site_quiz", "project": "Jebel Sifah", "page_url": "https://muriya.photon.estate/jebel-sifah#quiz", "lang": "en", "phone_cc": "+44"}}
+  ]
+}

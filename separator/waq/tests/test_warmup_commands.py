@@ -1,0 +1,103 @@
+"""manage.py waq_warmup_dryrun / waq_warmup_load on the real fixtures."""
+
+import json
+from io import StringIO
+from pathlib import Path
+
+import pytest
+from django.core.management import call_command
+from django.core.management.base import CommandError
+
+from separator.waq.models import WaqDialogue, WaqEvent, WaqFlow, WaqLead, WaqMessage
+
+from .conftest import make_flow
+
+pytestmark = pytest.mark.django_db
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def dryrun(tmp_path, *extra):
+    out = StringIO()
+    call_command(
+        "waq_warmup_dryrun",
+        "--campaign", "24553754792",
+        "--payload", str(FIXTURES / "warmup_leads.json"),
+        "--script", str(FIXTURES / "warmup_script.json"),
+        "--homes", str(FIXTURES / "warmup_homes.json"),
+        "--out", str(tmp_path),
+        *extra,
+        stdout=out,
+    )
+    return out.getvalue()
+
+
+def test_dryrun_on_the_four_real_leads(tmp_path, monkeypatch):
+    import requests
+
+    from separator.waba import utils as waba_utils
+
+    monkeypatch.setattr(waba_utils, "call_api", lambda **kw: pytest.fail("Graph called"))
+    monkeypatch.setattr(requests, "post", lambda *a, **kw: pytest.fail("HTTP called"))
+    text = dryrun(tmp_path, "--today", "2026-12-09")
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["1353.json", "1361.json", "1365.json", "1367.json", "summary.md"]
+    assert "Script problems: 0; stock problems: 0" in text
+    counts = {}
+    for deal_id in (1353, 1361, 1365, 1367):
+        result = json.loads((tmp_path / f"{deal_id}.json").read_text(encoding="utf-8"))
+        assert result["problems"] == []
+        assert result["carousel"]["kind"] == "carousel"
+        cards = result["carousel"]["cards"]
+        counts[deal_id] = len(cards)
+        assert all(card["length"] <= 160 and card["line_breaks"] <= 2 for card in cards)
+        assert result["carousel"]["message"]["payload"]["interactive"]["type"] == "carousel"
+        assert result["bridge"]["message"]["payload"]["interactive"]["action"]["buttons"]
+        assert all(node["message"] for node in result["nodes"].values())
+        assert all(b["length"] <= 20 for node in result["nodes"].values() for b in node["buttons"])
+        assert "{" not in result["booked_on_sample_form"]["message"]["readable"]
+    assert counts == {1353: 6, 1361: 5, 1365: 10, 1367: 2}
+    # Nothing written.
+    assert not WaqFlow.objects.exists() and not WaqLead.objects.exists()
+    assert not WaqDialogue.objects.exists() and not WaqEvent.objects.exists() and not WaqMessage.objects.exists()
+
+
+def test_dryrun_reports_a_stale_price_as_fallback(tmp_path):
+    dryrun(tmp_path, "--today", "2027-02-01")
+    result = json.loads((tmp_path / "1365.json").read_text(encoding="utf-8"))
+    assert result["carousel"]["kind"] == "fallback" and result["carousel"]["reason"] == "прайс старый"
+
+
+def test_load_shows_then_applies(tmp_path):
+    flow = make_flow(campaign_id="24553754792")
+    facts = tmp_path / "facts.md"
+    facts.write_text("private facts", encoding="utf-8")
+    args = [
+        "waq_warmup_load",
+        "--campaign", "24553754792",
+        "--script", str(FIXTURES / "warmup_script.json"),
+        "--homes", str(FIXTURES / "warmup_homes.json"),
+        "--facts", str(facts),
+    ]
+    out = StringIO()
+    call_command(*args, stdout=out)
+    assert "dry: nothing saved" in out.getvalue() and "private facts" not in out.getvalue()
+    flow.refresh_from_db()
+    assert flow.warmup_script == {} and flow.warmup_facts == ""
+    out = StringIO()
+    call_command(*args, "--apply", stdout=out)
+    flow.refresh_from_db()
+    assert flow.warmup_script == json.loads((FIXTURES / "warmup_script.json").read_text(encoding="utf-8"))
+    assert flow.warmup_homes["price_date"] == "2026-12-07" and flow.warmup_facts == "private facts"
+    assert flow.warmup_enabled is False  # never switched on by the loader
+    out = StringIO()
+    call_command(*args, stdout=out)
+    assert "nothing to change" in out.getvalue()
+
+
+def test_load_refuses_an_invalid_script(tmp_path):
+    make_flow(campaign_id="24553754792")
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"nodes": {}}), encoding="utf-8")
+    with pytest.raises(CommandError, match="invalid"):
+        call_command("waq_warmup_load", "--campaign", "24553754792", "--script", str(bad), "--apply")
+    assert WaqFlow.objects.get().warmup_script == {}

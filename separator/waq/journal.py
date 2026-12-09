@@ -1,9 +1,10 @@
 """The conversation journal (WaqMessage): one row per message of the bot's dialogue.
 
-Called from four places only: the gate (the template, after a successful POST),
-tasks._send_reply and tasks._send_clarify (after a successful POST) and
+Called from: the gate (the template, after a successful POST),
+tasks._send_reply and tasks._send_clarify (after a successful POST),
 tasks.process_reply (an inbound message matched to a lead, before it is
-classified).
+classified) and the warmup dialogue (warmup.py: every message it sent and
+every inbound message routed to it).
 
 Hard rule: the journal never breaks or delays the bot.
 - Not a single journal query runs inside the caller's transaction or under its
@@ -192,6 +193,13 @@ def record_clarify(lead, payload, wamid):
         "interactive",
         f"{text}\n{line}" if line else text,
     )
+
+
+def record_dialogue(lead, text, wamid, msg_type):
+    """After a successful warmup message: its readable form (the body, the
+    [buttons], "Карусель: ..." / "Форма: ..." lines) built from the payload
+    that was sent (warmup.Message.readable)."""
+    record(lead, WaqMessage.DIRECTION_OUT, WaqMessage.KIND_DIALOGUE, wamid, msg_type, text)
 
 
 def record_inbound(lead, message):

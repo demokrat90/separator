@@ -527,7 +527,8 @@ def test_the_migration_only_adds(cfg):
     from django.db.migrations.loader import MigrationLoader
 
     loader = MigrationLoader(None, ignore_no_migrations=True)
-    migration = loader.disk_migrations[("waq", sorted(n for a, n in loader.disk_migrations if a == "waq")[-1])]
+    # The journal's own migration (a later one, 0013_warmup, also only adds).
+    migration = loader.disk_migrations[("waq", "0012_waqmessage")]
     assert {type(op).__name__ for op in migration.operations} == {"CreateModel"}
 
 

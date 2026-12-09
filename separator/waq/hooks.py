@@ -6,6 +6,7 @@ with 1 s broker timeouts and no publish retries. No HTTP call (Telegram, Graph,
 Claude) is ever made from here: alerts are delivered by the waq worker.
 """
 
+import json
 import logging
 import re
 from datetime import timedelta
@@ -89,6 +90,9 @@ def slim_message(message):
         payload = button.get("payload")
     elif mtype == "interactive":
         interactive = message.get("interactive") or {}
+        if interactive.get("type") == "nfm_reply":
+            # A WhatsApp Flow answer (the warmup's booking form).
+            return _slim_form(message, interactive.get("nfm_reply") or {})
         for key in ("button_reply", "list_reply"):
             reply = interactive.get(key) or {}
             if reply.get("title") or reply.get("id"):
@@ -112,6 +116,66 @@ def slim_message(message):
             slim["media_id"] = media.get("id")
             slim["caption"] = media.get("caption")
     return slim
+
+
+FORM_TEXT = "форма отправлена"  # journal / open line only, never sent to a customer
+
+
+def _slim_form(message, reply):
+    try:
+        form = json.loads(reply.get("response_json") or "{}")
+    except (TypeError, ValueError):
+        form = {}
+    return {
+        "id": message.get("id"),
+        "type": message.get("type"),
+        "timestamp": message.get("timestamp"),
+        "text": FORM_TEXT,
+        "payload": "waq:form",
+        "form": form if isinstance(form, dict) else {},
+    }
+
+
+def dialogue_for(customer, quoted_id=None):
+    """The warmup dialogue an unmatched message of `customer` belongs to, or
+    None: active / quiet, younger than its flow's warmup_dialogue_days, flow
+    warmup on; the one whose message was quoted, else the latest. A plain
+    indexed SELECT (no lock); the journal is read only to pick among several."""
+    from .models import WaqDialogue, WaqMessage
+
+    now = timezone.now()
+    candidates = [
+        dialogue
+        for dialogue in WaqDialogue.objects.filter(phone=customer, state__in=WaqDialogue.ANSWERING_STATES)
+        .select_related("flow")
+        .order_by("-started_at")[:5]
+        if dialogue.flow is not None
+        and dialogue.flow.warmup_enabled
+        and now - dialogue.started_at <= timedelta(days=dialogue.flow.warmup_dialogue_days)
+    ]
+    if not candidates:
+        return None
+    if quoted_id and len(candidates) > 1:
+        lead_id = (
+            WaqMessage.objects.filter(direction=WaqMessage.DIRECTION_OUT, wamid=quoted_id)
+            .values_list("lead_id", flat=True)
+            .first()
+        )
+        for dialogue in candidates:
+            if lead_id and dialogue.lead_id == lead_id:
+                return dialogue
+    return candidates[0]
+
+
+def _to_dialogue(customer, message, quoted_id, status):
+    """No lead waits on this message: a warmup dialogue may (else `status`)."""
+    dialogue = dialogue_for(customer, quoted_id)
+    if dialogue is None:
+        return status
+    from . import tasks
+
+    publish(tasks.process_dialogue, [dialogue.id, slim_message(message)])
+    return "dialogue"
 
 
 def context_id(message):
@@ -190,8 +254,9 @@ def handle_inbound_value(value, phone=None):
                     )
                     if quoted is not None:
                         if not accepting.filter(pk=quoted.id).exists():
-                            # Closed (or out of the window): nobody's reply.
-                            handled.append("quoted lead closed")
+                            # Closed (or out of the window): nobody's reply -
+                            # unless its warmup dialogue is still running.
+                            handled.append(_to_dialogue(customer, message, quoted_id, "quoted lead closed"))
                             continue
                         publish(tasks.process_reply, [quoted.id, slim_message(message)])
                         handled.append("queued")
@@ -205,7 +270,9 @@ def handle_inbound_value(value, phone=None):
                     .first()
                 )
                 if lead is None:
-                    handled.append("not ours")
+                    # A lead waiting on a template (a new request of the same
+                    # number) always wins; only then a warmup dialogue.
+                    handled.append(_to_dialogue(customer, message, quoted_id, "not ours"))
                     continue
                 publish(tasks.process_reply, [lead.id, slim_message(message)])
                 handled.append("queued")
@@ -377,3 +444,69 @@ def handle_template_status(value):
     except Exception as exc:
         logger.error("waq: template status hook failed: %s", exc)
         return False
+
+
+# Commands to the connector, not messages to the customer (separator/bitrix/utils.py).
+OPERATOR_COMMANDS = ("#wa_block", "#wa_unblock")
+
+
+def handle_operator_message(chat, bitrix_user_id=None, has_content=True, command=""):
+    """A Bitrix user wrote to the customer in the open line (ONIMCONNECTORMESSAGEADD,
+    waba connector): the warmup dialogues of the number end (state operator).
+
+    Not a takeover: an empty message, a #wa_block / #wa_unblock command, a user
+    listed in the flow's warmup_operator_ignore_ids (robots). The bot's own
+    lines in the open line go through imconnector.send.messages (as the
+    customer's side of the chat) and never arrive here.
+
+    One SELECT of the number's answering dialogues; the rows are taken with
+    SKIP LOCKED, so the hook never waits on a dialogue whose message is being
+    sent - those are handed to the waq worker. No HTTP; never raises.
+    """
+    try:
+        if not has_content or (command or "").strip().lower() in OPERATOR_COMMANDS:
+            return "not a takeover"
+        customer = normalize_phone(chat)
+        if not customer:
+            return "no phone"
+        from django.db import transaction
+
+        from .models import WaqDialogue, WaqEvent
+
+        user = "" if bitrix_user_id in (None, "") else str(bitrix_user_id).strip()
+        now = timezone.now()
+        with transaction.atomic():
+            rows = list(
+                WaqDialogue.objects.filter(phone=customer, state__in=WaqDialogue.ANSWERING_STATES)
+                .select_related("flow")
+                .order_by("-started_at")[:5]
+            )
+            if not rows:
+                return "no dialogue"
+            targets = [row for row in rows if row.flow is None or user not in row.flow.operator_ignore_ids()]
+            if not targets:
+                return "ignored user"
+            ids = [row.id for row in targets]
+            free = list(
+                WaqDialogue.objects.select_for_update(skip_locked=True)
+                .filter(pk__in=ids, state__in=WaqDialogue.ANSWERING_STATES)
+                .values_list("id", flat=True)
+            )
+            if free:
+                WaqDialogue.objects.filter(pk__in=free).update(state=WaqDialogue.STATE_OPERATOR, operator_at=now)
+                for row in targets:
+                    if row.id in free:
+                        WaqEvent.objects.create(
+                            lead_id=row.lead_id,
+                            kind=WaqEvent.KIND_OPERATOR,
+                            data={"deal_id": row.deal_id, "bitrix_user_id": user},
+                        )
+        busy = [dialogue_id for dialogue_id in ids if dialogue_id not in free]
+        if busy:
+            from . import tasks
+
+            publish(tasks.warmup_operator, [busy])
+        return "operator"
+    except Exception as exc:
+        logger.error("waq: operator hook failed: %s", type(exc).__name__)
+        return "error"

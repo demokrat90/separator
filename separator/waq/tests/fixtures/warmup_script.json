@@ -1,0 +1,318 @@
+{
+ "_note": "Synthetic test script: the shape (node ids, buttons, placeholders) of the real one, fictional texts.",
+ "bridge_delay_seconds": 7,
+ "carousel": {
+  "caption": "TEST CAPTION: homes for your answers.",
+  "other_coast_caption": "TEST OTHER: homes at *{other_resort}*.",
+  "single_caption": "TEST SINGLE:\n\n*{title} - {resort_short}*\n{bua}{garden_or_plot} · {handover_short}\n*${usd} (OMR {omr})*",
+  "card_body_from": "{title} · {resort_short}\n{bua}{garden_or_plot} · {handover_short}\nFrom ${usd} (OMR {omr}) TEST",
+  "card_body_exact": "{title} · {resort_short}\n{bua}{garden_or_plot} · {handover_short}\n${usd} (OMR {omr}) TEST",
+  "handover_ready": "Ready now",
+  "handover_months": "Keys in {months} mo",
+  "resort_names": {
+   "hawana-salalah": "Hawana Salalah",
+   "jebel-sifah": "Jebel Sifah"
+  },
+  "card_overrides": {
+   "salalah-01": {
+    "resort_short": "Lubana Island",
+    "garden_or_plot": " + 7.9 × 2.8 m terrace"
+   },
+   "salalah-10": {
+    "resort_short": "Lubana Island",
+    "garden_or_plot": " + 183-197 m² garden"
+   },
+   "salalah-02": {
+    "resort_short": "Amazi",
+    "garden_or_plot": ""
+   },
+   "salalah-04": {
+    "resort_short": "Lubana Island",
+    "garden_or_plot": " + 61.7 m² roof"
+   },
+   "salalah-06": {
+    "resort_short": "Lubana Island",
+    "garden_or_plot": " + 425-433 m² garden"
+   },
+   "salalah-08": {
+    "resort_short": "Lubana Island",
+    "garden_or_plot": " + 732 m² garden"
+   },
+   "salalah-09": {
+    "resort_short": "Amazi",
+    "garden_or_plot": " + 662 m² garden"
+   },
+   "sifah-heights": {
+    "resort_short": "The Heights",
+    "bua": "",
+    "garden_or_plot": ""
+   },
+   "sifah-golf-lake": {
+    "resort_short": "Golf Lake",
+    "bua": "",
+    "garden_or_plot": ""
+   },
+   "sifah-solaris": {
+    "resort_short": "Solaris",
+    "bua": "85-96 m²",
+    "garden_or_plot": " + Garden options"
+   },
+   "sifah-olive-farms": {
+    "resort_short": "Olive Farms",
+    "bua": "75-120 m²",
+    "garden_or_plot": " + 310-417 m² plot"
+   },
+   "sifah-raya": {
+    "resort_short": "Raya",
+    "bua": "183 m²",
+    "garden_or_plot": " + Golf or park plots"
+   }
+  },
+  "button_pdf": "PDF & floor plan",
+  "button_call": "Book a call",
+  "max_cards": 10
+ },
+ "nodes": {
+  "bridge": {
+   "text": "TEST BRIDGE",
+   "buttons": [
+    {
+     "title": "Why Oman & rentals",
+     "go": "why"
+    },
+    {
+     "title": "Payment & buying",
+     "go": "pay"
+    },
+    {
+     "title": "Compare two coasts",
+     "go": "coasts"
+    }
+   ]
+  },
+  "why": {
+   "text": "TEST WHY",
+   "buttons": [
+    {
+     "title": "Payment & buying",
+     "go": "pay"
+    },
+    {
+     "title": "Choose call time",
+     "go": "@call"
+    },
+    {
+     "title": "Not ready yet",
+     "go": "notready"
+    }
+   ]
+  },
+  "pay": {
+   "text": "TEST PAY",
+   "buttons": [
+    {
+     "title": "Choose call time",
+     "go": "@call"
+    },
+    {
+     "title": "Why Oman & rentals",
+     "go": "why"
+    },
+    {
+     "title": "Not ready yet",
+     "go": "notready"
+    }
+   ]
+  },
+  "coasts": {
+   "text": "TEST COASTS",
+   "buttons": [
+    {
+     "title": "Show other coast",
+     "go": "@other_coast"
+    },
+    {
+     "title": "Choose call time",
+     "go": "@call"
+    },
+    {
+     "title": "Not ready yet",
+     "go": "notready"
+    }
+   ]
+  },
+  "plan": {
+   "text": "TEST PLAN",
+   "buttons": [
+    {
+     "title": "Choose call time",
+     "go": "@call"
+    },
+    {
+     "title": "Payment & buying",
+     "go": "pay"
+    },
+    {
+     "title": "Not ready yet",
+     "go": "notready"
+    }
+   ]
+  },
+  "notready": {
+   "text": "TEST NOTREADY",
+   "buttons": [
+    {
+     "title": "Monthly updates",
+     "go": "@updates"
+    },
+    {
+     "title": "Choose call time",
+     "go": "@call"
+    },
+    {
+     "title": "No more messages",
+     "go": "@stop"
+    }
+   ]
+  },
+  "updates_done": {
+   "text": "TEST UPDATES_DONE",
+   "buttons": []
+  },
+  "stop_done": {
+   "text": "TEST STOP_DONE",
+   "buttons": []
+  },
+  "call": {
+   "text": "TEST CALL",
+   "buttons": [],
+   "flow_cta": "Choose a time",
+   "fallback": "call_fallback"
+  },
+  "booked": {
+   "text": "TEST BOOKED {day} at {time} ({tz}) via {format}",
+   "buttons": []
+  },
+  "call_fallback": {
+   "text": "TEST CALL_FALLBACK {tz}",
+   "buttons": [
+    {
+     "title": "Tomorrow morning",
+     "go": "@slot"
+    },
+    {
+     "title": "Tomorrow afternoon",
+     "go": "@slot"
+    },
+    {
+     "title": "Not ready yet",
+     "go": "notready"
+    }
+   ]
+  },
+  "card_call": {
+   "text": "TEST CARD_CALL {home_label} {tz}",
+   "buttons": [],
+   "flow_cta": "Choose a time",
+   "fallback": "card_call_fallback"
+  },
+  "card_call_fallback": {
+   "text": "TEST CARD_CALL_FALLBACK {home_label} {tz}",
+   "buttons": [
+    {
+     "title": "Tomorrow morning",
+     "go": "@slot"
+    },
+    {
+     "title": "Tomorrow afternoon",
+     "go": "@slot"
+    },
+    {
+     "title": "Not ready yet",
+     "go": "notready"
+    }
+   ]
+  },
+  "holding": {
+   "text": "TEST HOLDING",
+   "buttons": [
+    {
+     "title": "Wait for reply here",
+     "go": "@human"
+    },
+    {
+     "title": "Choose call time",
+     "go": "@call"
+    }
+   ]
+  },
+  "bot": {
+   "text": "TEST BOT",
+   "buttons": [
+    {
+     "title": "Ask a manager here",
+     "go": "@human"
+    },
+    {
+     "title": "Choose call time",
+     "go": "@call"
+    }
+   ]
+  },
+  "nudge": {
+   "text": "TEST NUDGE",
+   "buttons": [
+    {
+     "title": "1-min Oman guide",
+     "go": "guide"
+    },
+    {
+     "title": "Monthly updates",
+     "go": "@updates"
+    },
+    {
+     "title": "No more messages",
+     "go": "@stop"
+    }
+   ]
+  },
+  "guide": {
+   "text": "TEST GUIDE",
+   "buttons": [
+    {
+     "title": "Choose call time",
+     "go": "@call"
+    },
+    {
+     "title": "Monthly updates",
+     "go": "@updates"
+    },
+    {
+     "title": "No more messages",
+     "go": "@stop"
+    }
+   ]
+  },
+  "human_done": {
+   "text": "TEST HUMAN_DONE",
+   "buttons": []
+  },
+  "booked_slot": {
+   "text": "TEST BOOKED_SLOT {slot} {tz}",
+   "buttons": []
+  }
+ },
+ "openline_notes": {
+  "start": "TEST NOTE start",
+  "booked": "TEST NOTE booked",
+  "human": "TEST NOTE human",
+  "stopped": "TEST NOTE stopped",
+  "fallback": "TEST NOTE fallback"
+ },
+ "form_fields": {
+  "day": "day",
+  "time": "time",
+  "format": "method"
+ },
+ "tz_label": "{city} TZ"
+}
