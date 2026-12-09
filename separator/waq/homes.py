@@ -314,6 +314,17 @@ def pick_with_match(stock, payload, limit=scenario.CARDS_MAX):
     months = wanted_months(payload)
     if beds is None and months is None:
         return _pick(stock, payload, limit), True
+    house_name = str(payload.get("house_name") or "").strip().lower()
+    if house_name and any(str(h.get("title") or "").strip().lower() == house_name for h in records(stock)):
+        # Rule 3 on the whole stock: the house of the site's card stays first;
+        # only the other cards are narrowed to the bedrooms / timing.
+        cards = _pick(stock, payload, limit)
+        house = cards[:1] if cards and cards[0].title.strip().lower() == house_name else []
+        rest = cards[len(house):]
+        fitting = [card for card in rest if _misses(card.home, None, beds, months)[0] == 0]
+        if fitting or house:
+            return house + fitting, True
+        return rest, False
     types = wanted_types(payload.get("property_type"))
     community = str(payload.get("community_slug") or "").strip()
     candidates = [h for h in usable(stock) if not community or h["community"] == community]

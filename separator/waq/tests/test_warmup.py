@@ -1390,3 +1390,51 @@ def test_old_code_can_still_insert_a_flow(db):
     flow = WaqFlow.objects.get(campaign_id="90000000077")
     assert flow.warmup_enabled is False and flow.warmup_script == {} and flow.warmup_dialogue_days == 7
     assert flow.warmup_call_flow_mode == "published" and flow.warmup_nudge_after_min == 1230
+
+
+# ------------------------------------------------------------ review round 2
+
+
+def test_redelivered_qualifying_question_is_answered_once(w, llm, django_capture_on_commit_callbacks):
+    """Meta delivers "Yes, how much..." twice; both copies were queued while the
+    lead still waited. The first qualifies (the start answers the question),
+    the second must change nothing: one answer, one journal row."""
+    llm.label = classify.QUAL_QUESTION
+    lead = waiting_lead(campaign_id=w.flow.campaign_id, flow=w.flow, payload=dict(SALALAH_VILLA))
+    question = text_message("Yes, how much is the 4-bedroom villa?", "wamid.DUP")
+    with django_capture_on_commit_callbacks(execute=True):
+        assert tasks.process_reply(lead.id, question) == "qualified"
+        dialogue = WaqDialogue.objects.get(lead=lead)
+        warmup.start(dialogue.id, w.queued[0][1]["args"][1])
+        answers = len(payloads(w.bot))
+        assert tasks.process_reply(lead.id, question) == "duplicate"
+        # The hook's way (a re-delivery after the commit): the same.
+        assert warmup.process(dialogue.id, question) == "duplicate"
+    assert len(payloads(w.bot)) == answers
+    dialogue.refresh_from_db()
+    assert dialogue.inbound_count == 0
+    assert WaqMessage.objects.filter(lead=lead, direction="in", wamid="wamid.DUP").count() == 1
+    assert not WaqEvent.objects.filter(kind=WaqEvent.KIND_DIALOGUE_IN).exists()
+
+
+def test_redelivered_topic_button_is_answered_once(w, django_capture_on_commit_callbacks):
+    dialogue = dialogue_for(w.flow)
+    with django_capture_on_commit_callbacks(execute=True):
+        assert warmup.process(dialogue.id, tap("waq:go:why", "Why", "wamid.TWICE")) == warmup.SENT
+        assert warmup.process(dialogue.id, tap("waq:go:why", "Why", "wamid.TWICE")) == "duplicate"
+        assert tasks._hand_to_dialogue(dialogue.lead_id, tap("waq:go:why", "Why", "wamid.TWICE"), True) == "duplicate"
+    assert len(payloads(w.bot)) == 1
+    assert WaqMessage.objects.filter(direction="in", wamid="wamid.TWICE").count() == 1
+    dialogue.refresh_from_db()
+    assert dialogue.inbound_count == 1
+
+
+def test_late_yes_does_not_start_and_tells_a_person(w):
+    dialogue = dialogue_for(w.flow, started_at=timezone.now() - timedelta(hours=24),
+                            last_inbound_at=timezone.now() - timedelta(hours=24))
+    assert warmup.start(dialogue.id) == "late"
+    assert payloads(w.bot) == []  # not even reply_qual
+    assert state(dialogue) == WaqDialogue.STATE_FALLBACK
+    assert warmup.COMMENT_LATE in comments_of(w.bot)
+    assert any(warmup.COMMENT_LATE in text for _, kind, text in w.notified if kind == notify.KIND_WARMUP)
+    assert w.queued == []

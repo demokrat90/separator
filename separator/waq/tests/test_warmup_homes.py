@@ -464,3 +464,17 @@ def test_admin_form_refuses_an_invalid_script(script, stock):
     data["warmup_script"] = json.dumps(script)
     form = form_class(data=data)
     assert form.is_valid(), form.errors
+
+
+def test_house_name_stays_first_with_bedrooms_and_timing(stock):
+    # The site's card of a 1-bedroom chalet, the quiz says 4 bedrooms: the
+    # house first anyway, the others narrowed to 4 bedrooms (none fits here).
+    payload = {"house_name": "One-bedroom lagoon chalet", "bedrooms": "4", "community_slug": "hawana-salalah"}
+    cards, exact = homes.pick_with_match(stock, payload)
+    assert ids(cards) == ["salalah-01"] and exact
+    # 1 bedroom: the house, then the other types' cheapest that have 1 bedroom.
+    cards, _exact = homes.pick_with_match(stock, {**payload, "bedrooms": "1"})
+    assert ids(cards) == ["salalah-01", "salalah-10"]
+    # A Sifah house with a timing: the house first, others keep the timing.
+    cards, _exact = homes.pick_with_match(stock, {"house_name": "Single-storey villa on golf or park", "timing": "Ready now"})
+    assert ids(cards) == ["sifah-raya", "sifah-heights"]

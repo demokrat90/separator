@@ -66,6 +66,8 @@ COMMENT_NO_AFTER_QUAL = "AI: клиент нажал «нет» после кв�
 COMMENT_STOP = "AI: клиент попросил больше не писать"
 COMMENT_BOOKED = "AI: ЗАПИСЬ НА ЗВОНОК"
 COMMENT_OPERATOR_FIRST = "AI: оператор уже пишет клиенту · прогрев не начат"
+COMMENT_LATE = "AI: КВАЛ, окно 24 ч закрыто · прогрев не начат"
+WINDOW_CLOSED = "24 h window closed"
 NOTICE_HUMAN = "AI: клиент просит ответить в чате"
 NOTICE_MISCONFIGURED = "AI: прогрев — сообщение не отправлено, ошибка настройки сценария"
 NOTICE_NO_OTHER_COAST = "AI: прогрев — нет домов второго курорта"
@@ -402,7 +404,7 @@ def _blocked(dialogue, lead, flow, now, states, ignore_optout):
     if dialogue.state not in states:
         return f"state {dialogue.state}"
     if not _window_open(dialogue, now):
-        return "24 h window closed"
+        return WINDOW_CLOSED
     if not ignore_optout and WaqPhone.objects.filter(phone=lead.phone, opted_out=True).exists():
         return "stop list"
     return ""
@@ -642,6 +644,8 @@ def start(dialogue_id, question=None):
         _event(lead, WaqEvent.KIND_OPERATOR, step="operator wrote before the start")
         _comment(lead, COMMENT_OPERATOR_FIRST)
         return "operator"
+    if not _window_open(dialogue, timezone.now()):
+        return _late(dialogue, lead)
     if scenario.validate(script):
         return _fallback(dialogue, lead, "сценарий невалиден", question)
     problem = homes.stock_problem(flow.warmup_homes, flow.warmup_prices_max_age_days, timezone.localdate())
@@ -659,6 +663,8 @@ def start(dialogue_id, question=None):
     outcome = _send_cards(dialogue_id, good, caption_key(script, exact))
     if outcome.status in (FAILED, MISCONFIGURED):
         return _fallback(dialogue, lead, "карусель не отправлена", question)
+    if outcome.status == BLOCKED and outcome.detail == WINDOW_CLOSED:
+        return _late(dialogue, lead)
     if not outcome.sent:
         return f"not sent: {outcome.detail}"
     cards = outcome.message.cards
@@ -683,6 +689,17 @@ def caption_key(script, exact):
     if not exact and (scenario.carousel(script).get("closest_caption") or "").strip():
         return "closest_caption"
     return "caption"
+
+
+def _late(dialogue, lead):
+    """The "Yes" was handled when its 24 h window had (nearly) closed: nothing
+    can be sent, not even reply_qual; people take over."""
+    if _set_state(dialogue.id, WaqDialogue.STATE_FALLBACK) is None:
+        return "silent"
+    _event(lead, WaqEvent.KIND_WARMUP, step="late", reason=WINDOW_CLOSED)
+    _comment(lead, COMMENT_LATE)
+    notify.notify(lead, notify.KIND_WARMUP, f"{COMMENT_LATE} · {(lead.project or '').strip() or '—'}")
+    return "late"
 
 
 def _fallback(dialogue, lead, reason, question):
@@ -731,15 +748,24 @@ def bridge(dialogue_id):
 
 
 def _seen(lead_id, message_id):
+    """Already handled for this lead: by the dialogue (dialogue_in) or as a
+    reply to the template (process_reply's `reply` event). Meta re-delivers
+    webhooks: a second copy of the qualifying "Yes, how much..." (answered by
+    warmup.start) or of a button tap must not be answered again."""
     return WaqEvent.objects.filter(
-        lead_id=lead_id, kind=WaqEvent.KIND_DIALOGUE_IN, data__message_id=message_id
+        lead_id=lead_id,
+        kind__in=(WaqEvent.KIND_DIALOGUE_IN, WaqEvent.KIND_REPLY),
+        data__message_id=message_id,
     ).exists()
 
 
 def process(dialogue_id, message, journaled=False):
     """One inbound message of a dialogue (queued by the hook, or handed over by
     process_reply when the lead was qualified in between: then `journaled`
-    if it already wrote the journal row)."""
+    if it already wrote the journal row).
+
+    The duplicate check runs under the dialogue's row lock before any effect,
+    the journal included; it covers both ways in (hook and hand-over)."""
     message = message if isinstance(message, dict) else {}
     message_id = message.get("id")
     if not message_id:
@@ -750,8 +776,6 @@ def process(dialogue_id, message, journaled=False):
     if _seen(dialogue.lead_id, message_id):
         return "duplicate"
     lead = _lead(dialogue)
-    if not journaled:
-        journal.record_inbound(lead, message)
 
     with transaction.atomic():
         dialogue = WaqDialogue.objects.select_for_update().get(pk=dialogue_id)
@@ -766,6 +790,8 @@ def process(dialogue_id, message, journaled=False):
         dialogue.inbound_count += 1
         dialogue.save(update_fields=["last_inbound_at", "inbound_count"])
         state = dialogue.state
+        if not journaled:
+            journal.record_inbound(lead, message)  # written after this commit
     if state not in WaqDialogue.ANSWERING_STATES:
         return f"silent: {state}"
     return _dispatch(dialogue, lead, message)
