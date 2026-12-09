@@ -500,12 +500,16 @@ def card_body(card, carousel):
 def plan_fields(card, carousel):
     """Placeholders of the plan / plan_missing nodes: the card's own fields
     (a lot: its garden and exact price), home_label and the record's
-    release_line / release_detail ('' if the record has none)."""
+    release_line / release_detail ('' if the record has none) and price_from."""
     fields = card_fields(card, carousel)
     fields["home_label"] = home_label(card, carousel)
     for key in ("release_line", "release_detail"):
         value = card.home.get(key)
         fields[key] = value.strip() if isinstance(value, str) else ""
+    # A "from" price (a type or release) gets the configured word before it; a
+    # lot or a record with one price gets nothing (no "From" before an exact price).
+    word = carousel.get("price_from_word")
+    fields["price_from"] = "" if card.exact or not isinstance(word, str) else word
     return fields
 
 

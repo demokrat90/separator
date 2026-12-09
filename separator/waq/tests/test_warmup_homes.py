@@ -184,6 +184,27 @@ def test_plan_fields_carry_the_lot_and_the_release_lines(stock, script):
     assert sifah["release_line"].startswith("A completed home") and sifah["release_detail"]
 
 
+
+def test_plan_fields_price_from_word_only_before_a_from_price(stock, script):
+    carousel = dict(scenario.carousel(script), price_from_word="From ")
+    lot = homes.plan_fields(homes.find_card(stock, "salalah-06~1"), carousel)
+    assert lot["price_from"] == ""  # a lot: exact price
+    release = homes.plan_fields(homes.find_card(stock, "sifah-heights"), carousel)
+    assert release["price_from"] == "From "
+    no_word = homes.plan_fields(homes.find_card(stock, "sifah-heights"), scenario.carousel(script))
+    assert no_word["price_from"] == ""
+    text = scenario.render("{price_from}*${usd}*", lot)
+    assert text == "*$625,443*"
+
+
+def test_price_from_word_is_checked(script):
+    bad = copy.deepcopy(script)
+    bad["carousel"]["price_from_word"] = "From {usd} "
+    assert any("price_from_word" in error for error in scenario.validate(bad))
+    good = copy.deepcopy(script)
+    good["carousel"]["price_from_word"] = "From "
+    assert not any("price_from_word" in error for error in scenario.validate(good))
+
 def test_tidy_node_text():
     text = "A (T - 79 m², Keys).\n \n\nEND\n\n\nMORE"
     assert scenario.tidy_node_text(text) == "A (T - 79 m², Keys).\n\nEND\n\nMORE"

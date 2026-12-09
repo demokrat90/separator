@@ -73,6 +73,7 @@ NODE_PLACEHOLDERS = frozenset(
     CARD_FIELDS
     + ("tz", "home_label", "other_resort", "day", "time", "format", "slot", "summary")
     + ("release_line", "release_detail")  # plan / plan_missing: from the stock record
+    + ("price_from",)  # plan / plan_missing: carousel.price_from_word for a "from" price, else ""
 )
 CAROUSEL_TEXTS = (
     "caption",
@@ -220,6 +221,10 @@ def _validate_carousel(errors, value):
         _check_text(errors, "carousel.closest_caption", value["closest_caption"], BODY_MAX, frozenset())
     if "home_label" in value:
         _check_text(errors, "carousel.home_label", value["home_label"], 200, CAROUSEL_PLACEHOLDERS["home_label"])
+    if "price_from_word" in value:
+        # The word put before a "from" price in the plan nodes ({price_from}); may end with a space.
+        if not isinstance(value["price_from_word"], str) or len(value["price_from_word"]) > 20 or placeholders(value["price_from_word"]):
+            errors.append("carousel.price_from_word: a short text without placeholders")
     if "max_cards" in value:
         cards = value["max_cards"]
         if not isinstance(cards, int) or isinstance(cards, bool) or not CARDS_MIN <= cards <= CARDS_MAX:
