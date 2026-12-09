@@ -122,6 +122,73 @@ def test_apartment_without_area_reads_ready_now(stock, script):
     assert text.split("\n")[1] == "Ready now"
 
 
+# ----------------------------------------------------- bedrooms and timing
+
+
+def what_if(deal_id):
+    leads = load("warmup_leads_what_if.json")["leads"]
+    return next(lead["payload"] for lead in leads if lead["deal_id"] == deal_id)
+
+
+def test_four_bedrooms_in_salalah_are_exact(stock):
+    cards, exact = homes.pick_with_match(stock, what_if(91365))
+    assert exact and ids(cards) == ["salalah-08", "salalah-09"]
+
+
+def test_villa_ready_now_in_sifah_has_no_exact_match_closest_of_the_same_resort(stock):
+    cards, exact = homes.pick_with_match(stock, what_if(91367))
+    assert exact is False
+    # Fewest misses (one each), the villa types asked for first, then the
+    # ready apartments that keep the timing; never Salalah.
+    assert ids(cards) == ["sifah-olive-farms", "sifah-raya", "sifah-heights", "sifah-golf-lake"]
+
+
+def test_apartment_ready_now_in_sifah_is_exact(stock):
+    cards, exact = homes.pick_with_match(stock, what_if(91368))
+    assert exact and ids(cards) == ["sifah-heights", "sifah-golf-lake"]
+
+
+@pytest.mark.parametrize("deal_id", [1353, 1361, 1365, 1367])
+@pytest.mark.parametrize("unset", [{}, {"bedrooms": "Doesn't matter", "timing": "Flexible"},
+                                   {"bedrooms": "__any__", "timing": ""}, {"bedrooms": "Any"}])
+def test_without_bedrooms_and_timing_nothing_changes(stock, deal_id, unset):
+    base = quiz(deal_id)
+    cards, exact = homes.pick_with_match(stock, {**base, **unset})
+    assert exact and ids(cards) == ids(homes._pick(stock, base, 10))
+
+
+@pytest.mark.parametrize(
+    "answer, beds",
+    [("4", 4), ("4 bedrooms", 4), ("Studio", 0), ("Doesn't matter", None), ("Doesn\u2019t matter", None),
+     ("", None), ("__any__", None), ("lots", None)],
+)
+def test_bedrooms_answers(answer, beds):
+    assert homes.wanted_bedrooms({"bedrooms": answer}) == beds
+
+
+@pytest.mark.parametrize(
+    "answer, months",
+    [("Ready now", (0, 0)), ("Around two years", (13, 30)), ("Around three years", (31, 48)),
+     ("Flexible", None), ("", None)],
+)
+def test_timing_answers(answer, months):
+    assert homes.wanted_months({"timing": answer}) == months
+
+
+def test_plan_fields_carry_the_lot_and_the_release_lines(stock, script):
+    carousel = scenario.carousel(script)
+    lot = homes.plan_fields(homes.find_card(stock, "salalah-06~1"), carousel)
+    assert lot["garden_or_plot"] == " + 425 m² garden" and lot["usd"] == "625,443"
+    assert lot["release_line"] == "" and lot["release_detail"] == ""
+    sifah = homes.plan_fields(homes.find_card(stock, "sifah-heights"), carousel)
+    assert sifah["release_line"].startswith("A completed home") and sifah["release_detail"]
+
+
+def test_tidy_node_text():
+    text = "A (T - 79 m², Keys).\n \n\nEND\n\n\nMORE"
+    assert scenario.tidy_node_text(text) == "A (T - 79 m², Keys).\n\nEND\n\nMORE"
+
+
 # --------------------------------------------------------------- other rules
 
 

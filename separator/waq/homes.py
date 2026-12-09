@@ -9,6 +9,7 @@ Picking (spec section 4) works on the lead's quiz answers in lead.payload:
 community_slug, property_type, house_name, request.
 """
 
+import re
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 
@@ -249,9 +250,99 @@ def _one_per_type(homes):
     return _cheapest_first(best.values())
 
 
-def pick(stock, payload, limit=scenario.CARDS_MAX):
-    """The cards for the lead's quiz answers (rules 3-8 of the spec)."""
+# Optional quiz answers (the site may send them): "not set" values.
+ANY_ANSWERS = ("", "any", "__any__", "doesn't matter", "does not matter", "flexible")
+# Sifah's timing answers -> keys_months range (data matching, not texts).
+TIMING_MONTHS = (("ready", (0, 0)), ("two year", (13, 30)), ("three year", (31, 48)))
+
+
+def _said(payload, key):
+    value = str(payload.get(key) or "").strip().lower().replace("\u2019", "'")
+    return "" if value in ANY_ANSWERS else value
+
+
+def wanted_bedrooms(payload):
+    """Bedrooms asked for (Studio = 0), or None if not set."""
+    text = _said(payload, "bedrooms")
+    if not text:
+        return None
+    if "studio" in text:
+        return 0
+    digits = re.search(r"\d+", text)
+    return int(digits.group(0)) if digits else None
+
+
+def wanted_months(payload):
+    """(min, max) keys_months for the timing answer, or None if not set."""
+    text = _said(payload, "timing")
+    for keyword, months in TIMING_MONTHS:
+        if keyword in text:
+            return months
+    return None
+
+
+def _bedroom_range(home):
+    beds = home.get("bedrooms")
+    if isinstance(beds, list) and len(beds) == 2 and all(isinstance(b, int) and not isinstance(b, bool) for b in beds):
+        return beds
+    return None
+
+
+def _misses(home, types, beds, months):
+    """Sort key of a record against the wishes: (number of misses, distance in
+    bedrooms, price). A record without the data misses that wish."""
+    miss_type = bool(types) and home["type"] not in types
+    span = _bedroom_range(home)
+    miss_beds = beds is not None and not (span and span[0] <= beds <= span[1])
+    far_beds = 0 if not miss_beds else (min(abs(beds - edge) for edge in span) if span else 99)
+    keys = home.get("keys_months")
+    has_keys = isinstance(keys, int) and not isinstance(keys, bool)
+    miss_keys = months is not None and not (has_keys and months[0] <= keys <= months[1])
+    return (miss_type + miss_beds + miss_keys, far_beds, home["usd"])
+
+
+def pick_with_match(stock, payload, limit=scenario.CARDS_MAX):
+    """(cards, exact). Without bedrooms / timing in the quiz: pick() as it
+    always was, exact. With them: the exact matches (type, bedrooms within the
+    record's range, keys in the timing range) go through rules 3-5; with no
+    exact match, the closest homes of the same resort (never another resort):
+    fewest misses, then nearest in bedrooms, then price; half of the places to
+    the type asked for, half to what keeps the other wishes; exact=False (the
+    carousel then takes closest_caption)."""
     payload = payload if isinstance(payload, dict) else {}
+    beds = wanted_bedrooms(payload)
+    months = wanted_months(payload)
+    if beds is None and months is None:
+        return _pick(stock, payload, limit), True
+    types = wanted_types(payload.get("property_type"))
+    community = str(payload.get("community_slug") or "").strip()
+    candidates = [h for h in usable(stock) if not community or h["community"] == community]
+    exact = [h for h in candidates if _misses(h, types, beds, months)[0] == 0]
+    if exact:
+        exact_ids = {h["id"] for h in exact}
+        narrowed = dict(stock, homes=[h for h in records(stock) if h.get("id") in exact_ids])
+        return _pick(narrowed, payload, limit), True
+    ranked = sorted(candidates, key=lambda h: _misses(h, types, beds, months))
+    if not ranked:
+        return [], False
+    least = _misses(ranked[0], types, beds, months)[0]
+    near = [h for h in ranked if _misses(h, types, beds, months)[0] == least]
+    if types and limit >= 2:
+        same = [h for h in near if h["type"] in types]
+        other = [h for h in near if h["type"] not in types]
+        take = same[: limit - min(len(other), limit // 2)]
+        near = take + other[: limit - len(take)]
+    return [record_card(home) for home in near[:limit]], False
+
+
+def pick(stock, payload, limit=scenario.CARDS_MAX):
+    """The cards for the lead's quiz answers (rules 3-8 of the spec, plus the
+    optional bedrooms / timing answers: see pick_with_match)."""
+    return pick_with_match(stock, payload, limit)[0]
+
+
+def _pick(stock, payload, limit):
+    """Rules 3-8 on the stock given."""
     homes = usable(stock)
     community = str(payload.get("community_slug") or "").strip()
     types = wanted_types(payload.get("property_type"))
@@ -393,6 +484,18 @@ def card_body(card, carousel):
     if text.count("\n") > scenario.CARD_NEWLINES_MAX:
         return text, f"card {card.card_id}: more than {scenario.CARD_NEWLINES_MAX} line breaks"
     return text, ""
+
+
+def plan_fields(card, carousel):
+    """Placeholders of the plan / plan_missing nodes: the card's own fields
+    (a lot: its garden and exact price), home_label and the record's
+    release_line / release_detail ('' if the record has none)."""
+    fields = card_fields(card, carousel)
+    fields["home_label"] = home_label(card, carousel)
+    for key in ("release_line", "release_detail"):
+        value = card.home.get(key)
+        fields[key] = value.strip() if isinstance(value, str) else ""
+    return fields
 
 
 def home_label(card, carousel):

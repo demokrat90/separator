@@ -243,6 +243,28 @@ def test_one_home_goes_as_an_image_message_with_the_card_buttons(w):
     assert w.queued[-1][0] == "warmup_bridge"
 
 
+@pytest.mark.parametrize(
+    "payload, caption_key",
+    [
+        ({**SIFAH_VILLA, "timing": "Ready now"}, "closest_caption"),  # no exact match
+        ({**SIFAH_VILLA, "property_type": "Apartment", "timing": "Ready now"}, "caption"),
+        (dict(SIFAH_VILLA), "caption"),
+    ],
+)
+def test_caption_depends_on_an_exact_match(w, payload, caption_key):
+    dialogue = dialogue_for(w.flow, payload)
+    warmup.start(dialogue.id)
+    assert last(w.bot)["interactive"]["body"]["text"] == w.flow.warmup_script["carousel"][caption_key]
+
+
+def test_closest_without_closest_caption_uses_caption(w):
+    del w.flow.warmup_script["carousel"]["closest_caption"]
+    w.flow.save()
+    dialogue = dialogue_for(w.flow, {**SIFAH_VILLA, "timing": "Ready now"})
+    warmup.start(dialogue.id)
+    assert last(w.bot)["interactive"]["body"]["text"] == w.flow.warmup_script["carousel"]["caption"]
+
+
 @pytest.mark.parametrize("problem", ["stale", "empty", "none"])
 def test_no_carousel_falls_back_to_reply_qual(w, problem):
     stock = fresh_stock()
@@ -594,7 +616,14 @@ def test_pdf_button_sends_the_plan_as_a_jpeg_image_then_the_plan_node(w):
     assert image["type"] == "image" and image["image"]["id"] == "media-id-1"
     assert image["image"]["caption"].startswith("One-bedroom twin villa · Lubana Island")
     assert w.uploads.seen == ["https://muriya.photon.estate/muriya-assets/salalah/plan-10.webp"]
-    assert body_of(node) == node_text(w.flow, "plan")
+    # The plan node gets the tapped lot's own fields (its garden).
+    assert body_of(node) == "TEST PLAN (One-bedroom twin villa - 70 m² + 189 m² garden, Keys in 36 mo)."
+
+
+def test_plan_node_with_an_empty_garden_has_no_dangling_parts(w):
+    dialogue = dialogue_for(w.flow)
+    warmup.process(dialogue.id, tap("waq:pdf:salalah-02"))  # Amazi chalet: garden_or_plot ""
+    assert body_of(last(w.bot)) == "TEST PLAN (One-bedroom chalet with study - 79 m², Keys in 36 mo)."
 
 
 def test_pdf_link_goes_as_a_document(w):
@@ -616,9 +645,28 @@ def test_failed_upload_or_no_plan_sends_only_the_text(w):
     dialogue = dialogue_for(w.flow)
     warmup.process(dialogue.id, tap("waq:pdf:salalah-02", message_id="wamid.A"))
     assert [p["type"] for p in payloads(w.bot)] == ["interactive"]
+    # Nothing could be sent: plan_missing; the record has no release lines,
+    # their line is dropped.
+    assert body_of(last(w.bot)) == (
+        "TEST PLAN_MISSING *One-bedroom chalet with study (Amazi)* - *$299,996 (OMR 115,383)* (Keys in 36 mo)."
+        "\n\nTEST PLAN_MISSING END"
+    )
     warmup.process(dialogue.id, tap("waq:pdf:sifah-raya", message_id="wamid.B"))  # no plan on the site
     assert [p["type"] for p in payloads(w.bot)] == ["interactive", "interactive"]
-    assert body_of(last(w.bot)) == node_text(w.flow, "plan")
+    raya = homes.find_card(w.flow.warmup_homes, "sifah-raya").home
+    assert body_of(last(w.bot)) == (
+        "TEST PLAN_MISSING *Single-storey villa on golf or park (Raya)* - *$516,506 (OMR 198,656)* (Keys in 18 mo)."
+        f"\n{raya['release_line']} {raya['release_detail']}\n\nTEST PLAN_MISSING END"
+    )
+
+
+def test_unknown_placeholder_in_a_plan_node_still_blocks(w):
+    script = copy.deepcopy(w.flow.warmup_script)
+    script["nodes"]["plan_missing"]["text"] = "X {nobody}"
+    type(w.flow).objects.filter(pk=w.flow.pk).update(warmup_script=script)
+    dialogue = dialogue_for(w.flow)
+    assert warmup.process(dialogue.id, tap("waq:pdf:sifah-raya")) == warmup.MISCONFIGURED
+    assert payloads(w.bot) == []
 
 
 def test_plan_missing_node_when_there_is_nothing_to_send(w):

@@ -1,0 +1,53 @@
+{
+ "_note": "ГИПОТЕТИЧЕСКИЕ анкеты для проверки полей bedrooms/timing (сайт их пока не шлёт). По мотивам 1365 (клиент просил 4 спальни) и 1367 (Ready now), 09.12.2026.",
+ "leads": [
+  {
+   "deal_id": 91365,
+   "payload": {
+    "community_slug": "hawana-salalah",
+    "property_type": "Villa",
+    "bedrooms": "4",
+    "request": "",
+    "house_name": "",
+    "lead_source": "muriya_site_quiz",
+    "form_type": "muriya_site_quiz",
+    "project": "Hawana Salalah",
+    "page_url": "https://muriya.photon.estate/hawana-salalah#quiz",
+    "lang": "en",
+    "phone_cc": "+39"
+   }
+  },
+  {
+   "deal_id": 91367,
+   "payload": {
+    "community_slug": "jebel-sifah",
+    "property_type": "Villa",
+    "timing": "Ready now",
+    "request": "",
+    "house_name": "",
+    "lead_source": "muriya_site_quiz",
+    "form_type": "muriya_site_quiz",
+    "project": "Jebel Sifah",
+    "page_url": "https://muriya.photon.estate/jebel-sifah#quiz",
+    "lang": "en",
+    "phone_cc": "+44"
+   }
+  },
+  {
+   "deal_id": 91368,
+   "payload": {
+    "community_slug": "jebel-sifah",
+    "property_type": "Apartment",
+    "timing": "Ready now",
+    "request": "",
+    "house_name": "",
+    "lead_source": "muriya_site_quiz",
+    "form_type": "muriya_site_quiz",
+    "project": "Jebel Sifah",
+    "page_url": "https://muriya.photon.estate/jebel-sifah#quiz",
+    "lang": "en",
+    "phone_cc": "+44"
+   }
+  }
+ ]
+}

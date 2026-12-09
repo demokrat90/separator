@@ -70,7 +70,8 @@
   },
   "button_pdf": "PDF & floor plan",
   "button_call": "Book a call",
-  "max_cards": 10
+  "max_cards": 10,
+  "closest_caption": "TEST CLOSEST CAPTION: the nearest homes."
  },
  "nodes": {
   "bridge": {
@@ -142,7 +143,7 @@
    ]
   },
   "plan": {
-   "text": "TEST PLAN",
+   "text": "TEST PLAN ({title} - {bua}{garden_or_plot}, {handover_short}).",
    "buttons": [
     {
      "title": "Choose call time",
@@ -300,6 +301,23 @@
   "booked_slot": {
    "text": "TEST BOOKED_SLOT {slot} {tz}",
    "buttons": []
+  },
+  "plan_missing": {
+   "text": "TEST PLAN_MISSING *{title} ({resort_short})* - *${usd} (OMR {omr})* ({handover_short}).\n{release_line} {release_detail}\n\nTEST PLAN_MISSING END",
+   "buttons": [
+    {
+     "title": "Choose call time",
+     "go": "@call"
+    },
+    {
+     "title": "Payment & buying",
+     "go": "pay"
+    },
+    {
+     "title": "Not ready yet",
+     "go": "notready"
+    }
+   ]
   }
  },
  "openline_notes": {

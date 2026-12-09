@@ -204,10 +204,12 @@ def form_available(flow, phone):
     return True
 
 
-def node_message(ctx, node_id, values=None):
+def node_message(ctx, node_id, values=None, tidy=False):
     """The node as a WhatsApp message: a form (flow_cta, if the form can be
     sent; else its fallback node), buttons, or a plain text. Raises
-    Misconfigured (missing node, empty text, unfilled placeholder, limits)."""
+    Misconfigured (missing node, empty text, unfilled placeholder, limits).
+    tidy: a node filled with card fields whose values may be empty (plan,
+    plan_missing) loses dangling separators, double spaces, empty lines."""
     all_nodes = scenario.nodes(ctx.script)
     node = all_nodes.get(node_id)
     if node is None:
@@ -221,6 +223,8 @@ def node_message(ctx, node_id, values=None):
         if node is None:
             raise scenario.Misconfigured("form fallback node is missing")
     text = scenario.render(node.get("text") or "", values).strip()
+    if tidy:
+        text = scenario.tidy_node_text(text)
     if not text and node_id == "stop_done":
         text = (ctx.flow.reply_stop or "").strip()
     if not text:
@@ -624,16 +628,17 @@ def start(dialogue_id, question=None):
         return _fallback(dialogue, lead, "сценарий невалиден", question)
     problem = homes.stock_problem(flow.warmup_homes, flow.warmup_prices_max_age_days, timezone.localdate())
     good = []
+    exact = True
     if not problem:
         ctx = Context(dialogue, lead, flow, script, None)
-        cards = homes.pick(flow.warmup_homes, lead.payload, scenario.max_cards(script))
+        cards, exact = homes.pick_with_match(flow.warmup_homes, lead.payload, scenario.max_cards(script))
         good = _cards_for(ctx, cards)
         if not good:
             problem = homes.PROBLEM_NO_HOMES
     if problem:
         return _fallback(dialogue, lead, problem, question)
 
-    outcome = _send_cards(dialogue_id, good, "caption")
+    outcome = _send_cards(dialogue_id, good, caption_key(script, exact))
     if outcome.status in (FAILED, MISCONFIGURED):
         return _fallback(dialogue, lead, "карусель не отправлена", question)
     if not outcome.sent:
@@ -653,6 +658,13 @@ def start(dialogue_id, question=None):
     except Exception as exc:
         logger.error("waq: bridge not queued for dialogue %s: %s", dialogue_id, alerts.error_brief(exc))
     return "started"
+
+
+def caption_key(script, exact):
+    """closest_caption when no home matched every quiz answer (if set)."""
+    if not exact and (scenario.carousel(script).get("closest_caption") or "").strip():
+        return "closest_caption"
+    return "caption"
 
 
 def _fallback(dialogue, lead, reason, question):
@@ -948,12 +960,10 @@ def plan(dialogue_id, card_id):
     values = {}
     if card is not None:
         try:
-            ctx_script = dialogue.flow.warmup_script
-            values = homes.card_fields(card, scenario.carousel(ctx_script))
-            values["home_label"] = homes.home_label(card, scenario.carousel(ctx_script))
+            values = homes.plan_fields(card, scenario.carousel(dialogue.flow.warmup_script))
         except scenario.Misconfigured:
             values = {}
-    return send_node(dialogue_id, node_id, values).status
+    return dialogue_send(dialogue_id, lambda ctx: node_message(ctx, node_id, values, tidy=True)).status
 
 
 def book_card(dialogue_id, card_id):

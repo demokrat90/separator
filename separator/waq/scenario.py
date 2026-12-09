@@ -70,7 +70,9 @@ FORM_PAYLOAD = "waq:form"
 
 CARD_FIELDS = ("title", "resort_short", "bua", "garden_or_plot", "handover_short", "usd", "omr")
 NODE_PLACEHOLDERS = frozenset(
-    CARD_FIELDS + ("tz", "home_label", "other_resort", "day", "time", "format", "slot", "summary")
+    CARD_FIELDS
+    + ("tz", "home_label", "other_resort", "day", "time", "format", "slot", "summary")
+    + ("release_line", "release_detail")  # plan / plan_missing: from the stock record
 )
 CAROUSEL_TEXTS = (
     "caption",
@@ -85,6 +87,7 @@ CAROUSEL_TEXTS = (
 )
 CAROUSEL_PLACEHOLDERS = {
     "caption": frozenset(),
+    "closest_caption": frozenset(),
     "other_coast_caption": frozenset({"other_resort"}),
     "single_caption": frozenset(CARD_FIELDS),
     "card_body_from": frozenset(CARD_FIELDS),
@@ -213,6 +216,8 @@ def _validate_carousel(errors, value):
         if key.startswith("card_body") and isinstance(value[key], str):
             if value[key].count("\n") > CARD_NEWLINES_MAX:
                 errors.append(f"carousel.{key}: more than {CARD_NEWLINES_MAX} line breaks")
+    if "closest_caption" in value:
+        _check_text(errors, "carousel.closest_caption", value["closest_caption"], BODY_MAX, frozenset())
     if "home_label" in value:
         _check_text(errors, "carousel.home_label", value["home_label"], 200, CAROUSEL_PLACEHOLDERS["home_label"])
     if "max_cards" in value:
@@ -375,3 +380,16 @@ def tidy_card_line(line):
 
 def tidy_card_text(text):
     return "\n".join(tidy_card_line(line) if line.strip() else "" for line in text.split("\n"))
+
+
+def tidy_node_text(text):
+    """A node filled with card fields (plan / plan_missing): card-line tidying
+    per line, a line left empty by empty fields dropped, at most one blank
+    line in a row."""
+    lines = [tidy_card_line(line) if line.strip() else "" for line in text.split("\n")]
+    kept = []
+    for line in lines:
+        if not line and (not kept or not kept[-1]):
+            continue
+        kept.append(line)
+    return "\n".join(kept).strip()

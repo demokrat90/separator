@@ -128,6 +128,14 @@ class Command(BaseCommand):
                 f"tz {result.get('tz')}"
             )
             summary.append(f"- cards: {', '.join(c['id'] for c in cards) or '—'}")
+            summary.append(
+                f"- caption: {result['carousel'].get('caption_key') or '—'} "
+                f"(all quiz answers matched: {'yes' if result.get('exact_match') else 'no'})"
+            )
+            plan = result.get("plan_first_card") or {}
+            if plan:
+                text = ((plan.get("node") or {}).get("readable") or "(not built)").replace("\n", "\n  > ")
+                summary.append(f"- first card {plan['card']}: {plan['attachment']}, then {plan.get('node_id')}:\n  > {text}")
             summary.append(f"- other coast: {result.get('other_coast', {}).get('community') or '—'}")
             problems = result["problems"][len(common):]
             summary.append(f"- problems: {len(problems)}" + ("".join(f"\n  - {p}" for p in problems)))
@@ -155,7 +163,12 @@ class Command(BaseCommand):
 
         result["tz"] = attempt("tz", lambda: warmup.tz_label(script, phone))
         stock_problem = homes.stock_problem(flow.warmup_homes, flow.warmup_prices_max_age_days, today)
-        picked = homes.pick(flow.warmup_homes, payload, scenario.max_cards(script)) if not stock_problem else []
+        picked, exact = (
+            homes.pick_with_match(flow.warmup_homes, payload, scenario.max_cards(script))
+            if not stock_problem
+            else ([], True)
+        )
+        result["exact_match"] = exact
         good, card_problems = warmup.usable_cards(ctx, picked)
         problems += [f"card dropped: {p}" for p in card_problems]
         carousel = {"cards": []}
@@ -180,13 +193,16 @@ class Command(BaseCommand):
             carousel["message"] = _message_dump(message) if message else None
         else:
             carousel["kind"] = "carousel"
-            caption = (scenario.carousel(script).get("caption") or "")
+            carousel["caption_key"] = warmup.caption_key(script, exact)
+            caption = scenario.carousel(script).get(carousel["caption_key"]) or ""
             message = attempt("carousel", lambda: warmup.carousel_message(ctx, good, caption))
             carousel["message"] = _message_dump(message) if message else None
         result["carousel"] = carousel
 
         first = good[0][0] if good else None
-        card_values = attempt("card fields", lambda: warmup._card_values(ctx, first)) if first else {}
+        card_values = (
+            attempt("card fields", lambda: homes.plan_fields(first, scenario.carousel(script))) if first else {}
+        )
         sample_values = {
             **(card_values or {}),
             "other_resort": "",
@@ -196,7 +212,11 @@ class Command(BaseCommand):
         }
         nodes = {}
         for node_id in scenario.nodes(script):
-            message = attempt(f"node {node_id}", lambda node_id=node_id: warmup.node_message(ctx, node_id, sample_values))
+            tidy = node_id in ("plan", "plan_missing")
+            message = attempt(
+                f"node {node_id}",
+                lambda node_id=node_id, tidy=tidy: warmup.node_message(ctx, node_id, sample_values, tidy=tidy),
+            )
             nodes[node_id] = {**_node_dump(script, node_id), "message": _message_dump(message) if message else None}
         result["nodes"] = nodes
         result["bridge"] = nodes.get("bridge")
@@ -227,7 +247,8 @@ class Command(BaseCommand):
             plan = {"card": first.card_id, "pdf": pdf, "plan_image": plan_image}
             plan["attachment"] = "document" if pdf else ("image (webp -> JPEG upload)" if plan_image else "none")
             node_id = "plan" if (pdf or plan_image) or "plan_missing" not in scenario.nodes(script) else "plan_missing"
-            message = attempt(f"plan node {node_id}", lambda: warmup.node_message(ctx, node_id, sample_values))
+            message = attempt(f"plan node {node_id}", lambda: warmup.node_message(ctx, node_id, sample_values, tidy=True))
+            plan["node_id"] = node_id
             plan["node"] = _message_dump(message) if message else None
             result["plan_first_card"] = plan
             message = attempt("card_call", lambda: warmup.node_message(ctx, "card_call", sample_values))

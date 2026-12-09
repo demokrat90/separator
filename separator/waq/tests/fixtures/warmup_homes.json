@@ -409,7 +409,9 @@
       "available_count": null,
       "card_image": "https://muriya.photon.estate/muriya-assets/sifah/card-heights.webp",
       "plan_image": null,
-      "pdf": null
+      "pdf": null,
+      "release_line": "A completed home on the elevated side of the destination, with the marina and golf already operating below.",
+      "release_detail": "Current offer structure: paid in full at reservation."
     },
     {
       "id": "sifah-golf-lake",
@@ -432,7 +434,9 @@
       "available_count": null,
       "card_image": "https://muriya.photon.estate/muriya-assets/sifah/card-golf-lake.webp",
       "plan_image": null,
-      "pdf": null
+      "pdf": null,
+      "release_line": "One-bedroom apartments in completed buildings beside the course and the established community.",
+      "release_detail": "Current offer structure: paid in full at reservation."
     },
     {
       "id": "sifah-solaris",
@@ -455,7 +459,9 @@
       "available_count": null,
       "card_image": "https://muriya.photon.estate/muriya-assets/sifah/card-solaris.webp",
       "plan_image": null,
-      "pdf": null
+      "pdf": null,
+      "release_line": "Four-storey residences with their own pool, gym and spa. Ground-floor homes add private gardens.",
+      "release_detail": "Current offer structure: 10% down payment followed by seven quarterly instalments."
     },
     {
       "id": "sifah-olive-farms",
@@ -478,7 +484,9 @@
       "available_count": null,
       "card_image": "https://muriya.photon.estate/muriya-assets/sifah/card-olive-farms.webp",
       "plan_image": null,
-      "pdf": null
+      "pdf": null,
+      "release_line": "A single-storey home on the inland edge of the destination, facing the Al Hajar Mountains.",
+      "release_detail": "Current offer structure: 10% down payment and twelve quarterly instalments."
     },
     {
       "id": "sifah-raya",
@@ -501,7 +509,9 @@
       "available_count": null,
       "card_image": "https://muriya.photon.estate/muriya-assets/sifah/card-raya.webp",
       "plan_image": null,
-      "pdf": null
+      "pdf": null,
+      "release_line": "Courtyard-led villas with a separate garden pavilion for a majlis or a private wellness room.",
+      "release_detail": "Current offer structure: 10% down payment and seven quarterly instalments."
     }
   ]
 }
