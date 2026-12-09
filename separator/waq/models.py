@@ -154,33 +154,35 @@ class WaqFlow(models.Model):
 
     # ---- Warmup dialogue after "Yes" (warmup.py). Off unless switched on; the
     # texts and buttons live in warmup_script, the homes in warmup_homes.
-    warmup_enabled = models.BooleanField(default=False, help_text="После «Yes» вести сценарий прогрева")
-    warmup_script = models.JSONField(default=dict, blank=True, help_text="Тексты и кнопки сценария (scenario.py)")
-    warmup_homes = models.JSONField(default=dict, blank=True, help_text="Сток домов сайта (homes.py)")
-    warmup_prices_max_age_days = models.PositiveIntegerField(default=14)
-    warmup_llm_enabled = models.BooleanField(default=False, help_text="Свободные ответы через LLM")
-    warmup_facts = models.TextField(blank=True, default="", help_text="Факты для LLM, приватно")
+    # db_default: the code running before this release inserts flows without
+    # these columns; the database fills them.
+    warmup_enabled = models.BooleanField(default=False, db_default=False, help_text="После «Yes» вести сценарий прогрева")
+    warmup_script = models.JSONField(default=dict, db_default={}, blank=True, help_text="Тексты и кнопки сценария (scenario.py)")
+    warmup_homes = models.JSONField(default=dict, db_default={}, blank=True, help_text="Сток домов сайта (homes.py)")
+    warmup_prices_max_age_days = models.PositiveIntegerField(default=14, db_default=14)
+    warmup_llm_enabled = models.BooleanField(default=False, db_default=False, help_text="Свободные ответы через LLM")
+    warmup_facts = models.TextField(blank=True, default="", db_default="", help_text="Факты для LLM, приватно")
     warmup_banned = models.TextField(
-        blank=True, default="", help_text="Стоп-слова, по одному в строке: ответ LLM с любым не отправляется"
+        blank=True, default="", db_default="", help_text="Стоп-слова, по одному в строке: ответ LLM с любым не отправляется"
     )
     warmup_disclosure = models.TextField(
-        blank=True, default="", help_text="Абзац раскрытия ИИ к первому ответу LLM; пусто — без него"
+        blank=True, default="", db_default="", help_text="Абзац раскрытия ИИ к первому ответу LLM; пусто — без него"
     )
-    warmup_call_flow_id = models.CharField(max_length=64, blank=True, default="", help_text="id формы WhatsApp Flow")
+    warmup_call_flow_id = models.CharField(max_length=64, blank=True, default="", db_default="", help_text="id формы WhatsApp Flow")
     warmup_call_flow_mode = models.CharField(
         max_length=16,
         choices=[("published", "published"), ("draft", "draft (только test_phones)")],
-        default="published",
+        default="published", db_default="published",
     )
-    warmup_call_flow_screen = models.CharField(max_length=64, blank=True, default="")
-    warmup_booked_stage_id = models.CharField(max_length=64, blank=True, default="")
+    warmup_call_flow_screen = models.CharField(max_length=64, blank=True, default="", db_default="")
+    warmup_booked_stage_id = models.CharField(max_length=64, blank=True, default="", db_default="")
     warmup_booked_responsible_id = models.PositiveIntegerField(null=True, blank=True)
     warmup_operator_ignore_ids = models.CharField(
-        max_length=255, blank=True, default="", help_text="id пользователей Битрикса через запятую (роботы)"
+        max_length=255, blank=True, default="", db_default="", help_text="id пользователей Битрикса через запятую (роботы)"
     )
-    warmup_nudge_after_min = models.PositiveIntegerField(default=1230)
-    warmup_nudge_before_min = models.PositiveIntegerField(default=1350)
-    warmup_dialogue_days = models.PositiveIntegerField(default=7)
+    warmup_nudge_after_min = models.PositiveIntegerField(default=1230, db_default=1230)
+    warmup_nudge_before_min = models.PositiveIntegerField(default=1350, db_default=1350)
+    warmup_dialogue_days = models.PositiveIntegerField(default=7, db_default=7)
 
     class Meta:
         verbose_name = "WAQ flow"

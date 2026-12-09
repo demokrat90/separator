@@ -15,7 +15,7 @@ class Migration(migrations.Migration):
         migrations.AddField(
             model_name='waqflow',
             name='warmup_banned',
-            field=models.TextField(blank=True, default='', help_text='Стоп-слова, по одному в строке: ответ LLM с любым не отправляется'),
+            field=models.TextField(db_default='', blank=True, default='', help_text='Стоп-слова, по одному в строке: ответ LLM с любым не отправляется'),
         ),
         migrations.AddField(
             model_name='waqflow',
@@ -25,77 +25,77 @@ class Migration(migrations.Migration):
         migrations.AddField(
             model_name='waqflow',
             name='warmup_booked_stage_id',
-            field=models.CharField(blank=True, default='', max_length=64),
+            field=models.CharField(db_default='', blank=True, default='', max_length=64),
         ),
         migrations.AddField(
             model_name='waqflow',
             name='warmup_call_flow_id',
-            field=models.CharField(blank=True, default='', help_text='id формы WhatsApp Flow', max_length=64),
+            field=models.CharField(db_default='', blank=True, default='', help_text='id формы WhatsApp Flow', max_length=64),
         ),
         migrations.AddField(
             model_name='waqflow',
             name='warmup_call_flow_mode',
-            field=models.CharField(choices=[('published', 'published'), ('draft', 'draft (только test_phones)')], default='published', max_length=16),
+            field=models.CharField(db_default='published', choices=[('published', 'published'), ('draft', 'draft (только test_phones)')], default='published', max_length=16),
         ),
         migrations.AddField(
             model_name='waqflow',
             name='warmup_call_flow_screen',
-            field=models.CharField(blank=True, default='', max_length=64),
+            field=models.CharField(db_default='', blank=True, default='', max_length=64),
         ),
         migrations.AddField(
             model_name='waqflow',
             name='warmup_dialogue_days',
-            field=models.PositiveIntegerField(default=7),
+            field=models.PositiveIntegerField(db_default=7, default=7),
         ),
         migrations.AddField(
             model_name='waqflow',
             name='warmup_disclosure',
-            field=models.TextField(blank=True, default='', help_text='Абзац раскрытия ИИ к первому ответу LLM; пусто — без него'),
+            field=models.TextField(db_default='', blank=True, default='', help_text='Абзац раскрытия ИИ к первому ответу LLM; пусто — без него'),
         ),
         migrations.AddField(
             model_name='waqflow',
             name='warmup_enabled',
-            field=models.BooleanField(default=False, help_text='После «Yes» вести сценарий прогрева'),
+            field=models.BooleanField(db_default=False, default=False, help_text='После «Yes» вести сценарий прогрева'),
         ),
         migrations.AddField(
             model_name='waqflow',
             name='warmup_facts',
-            field=models.TextField(blank=True, default='', help_text='Факты для LLM, приватно'),
+            field=models.TextField(db_default='', blank=True, default='', help_text='Факты для LLM, приватно'),
         ),
         migrations.AddField(
             model_name='waqflow',
             name='warmup_homes',
-            field=models.JSONField(blank=True, default=dict, help_text='Сток домов сайта (homes.py)'),
+            field=models.JSONField(db_default={}, blank=True, default=dict, help_text='Сток домов сайта (homes.py)'),
         ),
         migrations.AddField(
             model_name='waqflow',
             name='warmup_llm_enabled',
-            field=models.BooleanField(default=False, help_text='Свободные ответы через LLM'),
+            field=models.BooleanField(db_default=False, default=False, help_text='Свободные ответы через LLM'),
         ),
         migrations.AddField(
             model_name='waqflow',
             name='warmup_nudge_after_min',
-            field=models.PositiveIntegerField(default=1230),
+            field=models.PositiveIntegerField(db_default=1230, default=1230),
         ),
         migrations.AddField(
             model_name='waqflow',
             name='warmup_nudge_before_min',
-            field=models.PositiveIntegerField(default=1350),
+            field=models.PositiveIntegerField(db_default=1350, default=1350),
         ),
         migrations.AddField(
             model_name='waqflow',
             name='warmup_operator_ignore_ids',
-            field=models.CharField(blank=True, default='', help_text='id пользователей Битрикса через запятую (роботы)', max_length=255),
+            field=models.CharField(db_default='', blank=True, default='', help_text='id пользователей Битрикса через запятую (роботы)', max_length=255),
         ),
         migrations.AddField(
             model_name='waqflow',
             name='warmup_prices_max_age_days',
-            field=models.PositiveIntegerField(default=14),
+            field=models.PositiveIntegerField(db_default=14, default=14),
         ),
         migrations.AddField(
             model_name='waqflow',
             name='warmup_script',
-            field=models.JSONField(blank=True, default=dict, help_text='Тексты и кнопки сценария (scenario.py)'),
+            field=models.JSONField(db_default={}, blank=True, default=dict, help_text='Тексты и кнопки сценария (scenario.py)'),
         ),
         migrations.AlterField(
             model_name='waqmessage',

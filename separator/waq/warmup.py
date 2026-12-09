@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 
 from django.db import transaction
+from django.db.models import F
 from django.utils import timezone
 
 from . import alerts, homes, journal, localtime, notify, scenario
@@ -64,6 +65,7 @@ COMMENT_MEDIA = "AI: медиа в диалоге · посмотреть вру
 COMMENT_NO_AFTER_QUAL = "AI: клиент нажал «нет» после квала · посмотреть вручную"
 COMMENT_STOP = "AI: клиент попросил больше не писать"
 COMMENT_BOOKED = "AI: ЗАПИСЬ НА ЗВОНОК"
+COMMENT_OPERATOR_FIRST = "AI: оператор уже пишет клиенту · прогрев не начат"
 NOTICE_HUMAN = "AI: клиент просит ответить в чате"
 NOTICE_MISCONFIGURED = "AI: прогрев — сообщение не отправлено, ошибка настройки сценария"
 NOTICE_NO_OTHER_COAST = "AI: прогрев — нет домов второго курорта"
@@ -126,6 +128,12 @@ def _event(lead, kind, **data):
         WaqEvent.objects.create(lead=lead, kind=kind, data={"deal_id": getattr(lead, "deal_id", None), **data})
     except Exception as exc:
         logger.error("waq: could not record %s: %s", kind, type(exc).__name__)
+
+
+def hooks_operator_wrote(phone, since, ignore_ids):
+    from . import hooks
+
+    return hooks.operator_messages_since(phone, since, ignore_ids)
 
 
 def _settings():
@@ -551,8 +559,10 @@ def applies(lead):
     return not flow.test_restricted() or lead.phone in flow.test_phone_list()
 
 
-def create_dialogue(lead, now):
-    """In process_reply's transaction, next to state=qualified."""
+def create_dialogue(lead, now, message_at=None):
+    """In process_reply's transaction, next to state=qualified. The start and
+    the 24 h window count from Meta's time of the "Yes" (never later than now)."""
+    start_at = min(message_at, now) if message_at else now
     dialogue, _created = WaqDialogue.objects.get_or_create(
         lead=lead,
         defaults={
@@ -560,8 +570,8 @@ def create_dialogue(lead, now):
             "deal_id": lead.deal_id,
             "flow": lead.flow,
             "state": WaqDialogue.STATE_ACTIVE,
-            "started_at": now,
-            "last_inbound_at": now,
+            "started_at": start_at,
+            "last_inbound_at": start_at,
         },
     )
     return dialogue
@@ -624,6 +634,14 @@ def start(dialogue_id, question=None):
     if flow is None:
         return "no flow"
     script = flow.warmup_script if isinstance(flow.warmup_script, dict) else {}
+    if hooks_operator_wrote(lead.phone, dialogue.started_at, flow.operator_ignore_ids()):
+        # A person already writes to the customer (before the dialogue existed,
+        # so the operator hook found nothing to end): the bot does not start.
+        if _set_state(dialogue_id, WaqDialogue.STATE_OPERATOR, operator_at=timezone.now()) is None:
+            return "not active"
+        _event(lead, WaqEvent.KIND_OPERATOR, step="operator wrote before the start")
+        _comment(lead, COMMENT_OPERATOR_FIRST)
+        return "operator"
     if scenario.validate(script):
         return _fallback(dialogue, lead, "сценарий невалиден", question)
     problem = homes.stock_problem(flow.warmup_homes, flow.warmup_prices_max_age_days, timezone.localdate())
@@ -672,6 +690,10 @@ def _fallback(dialogue, lead, reason, question):
     from . import flows
 
     tasks = _tasks()
+    # Claimed first, under the row lock: an operator or a stop in between wins
+    # and the old answer is not sent.
+    if _set_state(dialogue.id, WaqDialogue.STATE_FALLBACK) is None:
+        return "silent"
     cfg = WaqSettings.load()
     effective = flows.effective(cfg, lead)
     text = ((effective.reply_qual_question if question else effective.reply_qual) or "").strip()
@@ -680,7 +702,6 @@ def _fallback(dialogue, lead, reason, question):
         status = tasks._send_reply(lead.id, text, WaqLead.STATE_QUALIFIED)
         if status == tasks.REPLY_SENT:
             tasks._show_in_open_line(_settings(), lead, text)
-    _set_state(dialogue.id, WaqDialogue.STATE_FALLBACK)
     _event(lead, WaqEvent.KIND_WARMUP, step="fallback", reason=reason)
     _comment(lead, f"{COMMENT_FALLBACK}: {reason}")
     alerts.send_alert(f"warmup: carousel not built (deal {lead.deal_id}): {reason}")
@@ -715,8 +736,10 @@ def _seen(lead_id, message_id):
     ).exists()
 
 
-def process(dialogue_id, message):
-    """One inbound message of a dialogue (queued by the hook)."""
+def process(dialogue_id, message, journaled=False):
+    """One inbound message of a dialogue (queued by the hook, or handed over by
+    process_reply when the lead was qualified in between: then `journaled`
+    if it already wrote the journal row)."""
     message = message if isinstance(message, dict) else {}
     message_id = message.get("id")
     if not message_id:
@@ -727,7 +750,8 @@ def process(dialogue_id, message):
     if _seen(dialogue.lead_id, message_id):
         return "duplicate"
     lead = _lead(dialogue)
-    journal.record_inbound(lead, message)
+    if not journaled:
+        journal.record_inbound(lead, message)
 
     with transaction.atomic():
         dialogue = WaqDialogue.objects.select_for_update().get(pk=dialogue_id)
@@ -1232,7 +1256,7 @@ def _send_answer(dialogue_id, text):
 
     outcome = dialogue_send(dialogue_id, build)
     if outcome.sent:
-        fields = {"llm_answers": WaqDialogue.objects.get(pk=dialogue_id).llm_answers + 1}
+        fields = {"llm_answers": F("llm_answers") + 1}
         if state.get("disclosed"):
             fields["disclosed_at"] = timezone.now()
         WaqDialogue.objects.filter(pk=dialogue_id).update(**fields)
@@ -1304,14 +1328,21 @@ def run_schedule(now=None):
 # -------------------------------------------------------------------- operator
 
 
-def operator_takeover(dialogue_ids, now=None):
-    """Worker side of the operator hook (rows that were locked by a send)."""
+def operator_takeover(dialogue_ids, state=WaqDialogue.STATE_OPERATOR, user="", now=None):
+    """Worker side of the operator hook (rows that were locked by a send):
+    operator (a person wrote) or stopped (#wa_block)."""
+    from . import trace
+
     now = now or timezone.now()
+    stamp = {"operator_at": now} if state == WaqDialogue.STATE_OPERATOR else {"stopped_at": now}
     done = 0
     for dialogue_id in dialogue_ids or []:
-        dialogue = _set_state(dialogue_id, WaqDialogue.STATE_OPERATOR, operator_at=now)
+        dialogue = _set_state(dialogue_id, state, **stamp)
         if dialogue is not None:
             done += 1
-            _event(_lead(dialogue), WaqEvent.KIND_OPERATOR, step="operator took over (worker)")
+            lead = _lead(dialogue)
+            _event(lead, WaqEvent.KIND_OPERATOR, step="worker", bitrix_user_id=user, state=state)
+            if state == WaqDialogue.STATE_OPERATOR:
+                trace.emit_for(lead.id, lead.flow, trace.operator_line(user))
     return done
 

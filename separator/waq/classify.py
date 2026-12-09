@@ -25,6 +25,8 @@ MAX_TEXT_CHARS = 2000
 # payload back in `button.payload` when the customer taps the button.
 PAYLOAD_YES = "waq:yes"
 PAYLOAD_NO = "waq:no"
+# A WhatsApp Flow answer (nfm_reply), as slimmed by the hook: never classified.
+PAYLOAD_FORM = "waq:form"
 
 MEDIA_TYPES = ("audio", "voice", "image", "video", "document")
 

@@ -350,9 +350,9 @@ def process_dialogue(dialogue_id, message):
 
 
 @shared_task(queue=QUEUE, acks_late=False, ignore_result=True)
-def warmup_operator(dialogue_ids):
-    """Operator takeover of dialogues the hook found locked by a send."""
-    return warmup.operator_takeover(dialogue_ids)
+def warmup_operator(dialogue_ids, state="operator", user=""):
+    """Operator takeover / #wa_block of dialogues the hook found locked by a send."""
+    return warmup.operator_takeover(dialogue_ids, state, user)
 
 
 # ------------------------------------------------------------------------ statuses
@@ -506,8 +506,48 @@ def _opt_out(phone, reason, now):
         row.save(update_fields=["opted_out", "opted_out_at", "opt_out_reason"])
 
 
+# _process_reply() results that process_reply() finishes itself.
+NOT_WAITING = "not waiting"
+NOT_WAITING_JOURNALED = "not waiting (journaled)"
+FORM_OUTSIDE = "form outside warmup"
+FORM_OUTSIDE_COMMENT = "AI: ответ формы вне прогрева"
+
+
 @shared_task(queue=QUEUE, acks_late=False, ignore_result=True)
 def process_reply(lead_id, message):
+    """A customer's reply to the template (queued by the hook).
+
+    The hook queued it while the lead still waited; if the lead was qualified
+    in between (e.g. "Yes" and a question right after it) and has an
+    answering warmup dialogue, the message belongs to that dialogue."""
+    result = _process_reply(lead_id, message)
+    if result in (NOT_WAITING, NOT_WAITING_JOURNALED):
+        handed = _hand_to_dialogue(lead_id, message, journaled=result == NOT_WAITING_JOURNALED)
+        return handed or NOT_WAITING
+    if result == FORM_OUTSIDE:
+        lead = WaqLead.objects.select_related("flow").filter(pk=lead_id).first()
+        if lead is not None:
+            _timeline_comment(WaqSettings.load(), lead, FORM_OUTSIDE_COMMENT)
+        return "ignored"
+    return result
+
+
+def _hand_to_dialogue(lead_id, message, journaled):
+    """The lead's answering warmup dialogue takes the message (its own dedup
+    by message id); None if there is none."""
+    from .models import WaqDialogue
+
+    if not isinstance(message, dict) or not message.get("id"):
+        return None
+    dialogue = (
+        WaqDialogue.objects.filter(lead_id=lead_id, state__in=WaqDialogue.ANSWERING_STATES).only("id").first()
+    )
+    if dialogue is None:
+        return None
+    return warmup.process(dialogue.id, message, journaled=journaled)
+
+
+def _process_reply(lead_id, message):
     message = message if isinstance(message, dict) else {}
     message_id = message.get("id")
     if not message_id:
@@ -520,7 +560,7 @@ def process_reply(lead_id, message):
     # Cheap pre-check before any paid call; repeated under the lock below.
     lead = WaqLead.objects.filter(pk=lead_id).first()
     if lead is None or not lead.accepts_reply(message_at):
-        return "not waiting"
+        return NOT_WAITING
     if _already_processed(lead_id, message_id):
         return "duplicate"
 
@@ -530,6 +570,11 @@ def process_reply(lead_id, message):
 
     buttons = WaqSettings.load()
     label, source = classify.classify_local(message, buttons.button_yes_texts, buttons.button_no_texts)
+    # A WhatsApp Flow answer without a warmup dialogue: never an answer to the
+    # template (never to the classifier: a false QUAL would move the deal).
+    form_outside = str(message.get("payload") or "") == classify.PAYLOAD_FORM
+    if form_outside:
+        label, source = classify.IGNORED, None
     llm_error = None
     llm_error_kind = None
     if label is None:
@@ -553,7 +598,7 @@ def process_reply(lead_id, message):
     # A flow lead: media, an ignored type that is still the customer's message
     # (sticker, location, contact, ...) and a model "not sure" are an unclear
     # answer. An unavailable model is not: that stays an outage (alert).
-    unclear = in_flow and (
+    unclear = in_flow and not form_outside and (
         source == WaqLead.SOURCE_MEDIA
         or (label == classify.IGNORED and message.get("type") not in NOT_AN_ANSWER_TYPES)
         or (label == classify.UNSURE and llm_error_kind == "unsure")
@@ -572,7 +617,7 @@ def process_reply(lead_id, message):
         # the inbound path.
         lead = WaqLead.objects.select_for_update().filter(pk=lead_id).first()
         if lead is None or not lead.accepts_reply(message_at):
-            return "not waiting"
+            return NOT_WAITING_JOURNALED  # journaled above
         if _already_processed(lead_id, message_id):
             return "duplicate"
         if lead.answered_before_no_answer(message_at):
@@ -606,7 +651,7 @@ def process_reply(lead_id, message):
             if warmup.applies(lead):
                 # The warmup dialogue replaces reply_qual; created with the
                 # qualification, started by its own task after the commit.
-                warmup_dialogue = warmup.create_dialogue(lead, now)
+                warmup_dialogue = warmup.create_dialogue(lead, now, message_at)
         elif label in (classify.NOT_LEAD, classify.STOP):
             is_stop = label == classify.STOP
             lead.state = WaqLead.STATE_STOPPED if is_stop else WaqLead.STATE_NOT_LEAD
@@ -616,7 +661,7 @@ def process_reply(lead_id, message):
             lead.save(update_fields=update)
 
         if label == classify.IGNORED and not unclear:
-            return "ignored"
+            return FORM_OUTSIDE if form_outside else "ignored"
         if label == classify.UNSURE:
             WaqEvent.objects.create(
                 lead=lead,

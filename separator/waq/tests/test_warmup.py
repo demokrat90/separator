@@ -1063,8 +1063,10 @@ def test_operator_message_takes_over(w):
     [
         {"bitrix_user_id": "77", "has_content": True},  # a robot from the ignore list
         {"bitrix_user_id": "12", "has_content": False},  # empty
-        {"bitrix_user_id": "12", "has_content": True, "command": "#wa_block"},
         {"bitrix_user_id": "12", "has_content": True, "command": "#WA_UNBLOCK"},
+        {"bitrix_user_id": "", "has_content": True},  # the line's own automatic message
+        {"bitrix_user_id": "0", "has_content": True},
+        {"bitrix_user_id": None, "has_content": True},
     ],
 )
 def test_not_a_takeover(w, kwargs):
@@ -1237,3 +1239,154 @@ def test_media_download_through_the_real_requests_is_blocked_and_caught(bot):
     from separator.waq import media
 
     assert media.jpeg_media_id(bot.cfg.phone, "https://example.test/a.webp") is None
+
+
+
+# ------------------------------------------------------------ review round 1
+
+
+def test_operator_takeover_is_traced_while_the_flow_traces(w, monkeypatch, django_capture_on_commit_callbacks):
+    lines = []
+    monkeypatch.setattr(tasks.deliver_trace, "apply_async", lambda *a, **kw: lines.append(kw["args"]))
+    w.flow.trace_until = timezone.now() + timedelta(days=1)
+    w.flow.notify_telegram = True
+    w.flow.notify_telegram_chat_id = "-100123"
+    w.flow.save()
+    dialogue = dialogue_for(w.flow)
+    with django_capture_on_commit_callbacks(execute=True):
+        assert hooks.handle_operator_message(chat=CUSTOMER, bitrix_user_id="12") == "operator"
+    assert lines == [[dialogue.lead_id, "оператор 12 написал клиенту — бот в этом диалоге замолчал"]]
+
+
+def test_wa_block_stops_the_dialogue_without_a_message(w):
+    dialogue = dialogue_for(w.flow)
+    assert hooks.handle_operator_message(chat=CUSTOMER, bitrix_user_id="12", command="#wa_block") == "blocked"
+    dialogue.refresh_from_db()
+    assert dialogue.state == WaqDialogue.STATE_STOPPED and dialogue.stopped_at
+    assert WaqEvent.objects.get(kind=WaqEvent.KIND_OPERATOR).data["state"] == "stopped"
+    assert warmup.bridge(dialogue.id) == warmup.BLOCKED
+    assert payloads(w.bot) == []
+
+
+def test_operator_message_before_the_dialogue_stops_its_start(w):
+    """The operator wrote right after "Yes", before the dialogue existed (the
+    hook found nothing to end): the start sends nothing."""
+    assert hooks.handle_operator_message(chat=CUSTOMER, bitrix_user_id="12") == "no dialogue"
+    dialogue = dialogue_for(w.flow, started_at=timezone.now() - timedelta(minutes=1))
+    assert warmup.start(dialogue.id) == "operator"
+    assert payloads(w.bot) == []
+    assert state(dialogue) == WaqDialogue.STATE_OPERATOR
+    assert warmup.COMMENT_OPERATOR_FIRST in comments_of(w.bot)
+
+
+@pytest.mark.parametrize("case", ["before_yes", "ignored_user", "no_user"])
+def test_operator_messages_that_do_not_stop_the_start(w, case):
+    w.flow.warmup_operator_ignore_ids = "77"
+    w.flow.save()
+    user = {"before_yes": "12", "ignored_user": "77", "no_user": ""}[case]
+    hooks.handle_operator_message(chat=CUSTOMER, bitrix_user_id=user)
+    started = timezone.now() + timedelta(seconds=1) if case == "before_yes" else timezone.now() - timedelta(minutes=1)
+    dialogue = dialogue_for(w.flow, started_at=started)
+    assert warmup.start(dialogue.id) == "started"
+
+
+def test_operator_cache_error_is_silent(w, monkeypatch):
+    from django.core.cache import cache
+
+    monkeypatch.setattr(cache, "set", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("cache down")))
+    monkeypatch.setattr(cache, "get", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("cache down")))
+    assert hooks.handle_operator_message(chat=CUSTOMER, bitrix_user_id="12") == "no dialogue"
+    dialogue = dialogue_for(w.flow)
+    assert warmup.start(dialogue.id) == "started"
+
+
+def test_question_right_after_yes_reaches_the_dialogue(w, llm):
+    """The hook queued both messages while the lead still waited; when the
+    question is processed the lead is qualified: it goes to the dialogue
+    (before the start ran), so the silent-only bridge and nudge never go."""
+    lead = waiting_lead(campaign_id=w.flow.campaign_id, flow=w.flow, payload=dict(SALALAH_VILLA))
+    yes = {"id": "wamid.Y", "type": "button", "text": "x", "payload": "waq:yes", "timestamp": str(int(timezone.now().timestamp()))}
+    assert tasks.process_reply(lead.id, yes) == "qualified"
+    result = tasks.process_reply(lead.id, text_message("Can I pay in euros?", "wamid.Q"))
+    assert result == "holding (sent)"
+    dialogue = WaqDialogue.objects.get(lead=lead)
+    assert dialogue.inbound_count == 1
+    assert body_of(last(w.bot)) == node_text(w.flow, "holding")
+    assert llm.seen == []  # never classified as a template reply
+    # The start comes after: carousel yes, bridge no; no nudge either.
+    warmup.start(dialogue.id)
+    assert last(w.bot)["interactive"]["type"] == "carousel"
+    assert warmup.bridge(dialogue.id) == warmup.BLOCKED
+    WaqDialogue.objects.filter(pk=dialogue.pk).update(last_inbound_at=timezone.now() - timedelta(minutes=1300))
+    count = len(payloads(w.bot))
+    tasks.run_schedule()
+    assert len(payloads(w.bot)) == count
+    # The same message again: a duplicate for the dialogue.
+    assert tasks.process_reply(lead.id, text_message("Can I pay in euros?", "wamid.Q")) == "duplicate"
+
+
+def test_lead_closed_between_the_checks_hands_over_without_a_second_journal_row(w, monkeypatch):
+    dialogue = dialogue_for(w.flow)
+    lead = WaqLead.objects.get(pk=dialogue.lead_id)
+    answers = iter([True, False])
+    monkeypatch.setattr(WaqLead, "accepts_reply", lambda self, at: next(answers, False))
+    recorded = []
+    monkeypatch.setattr(journal, "record_inbound", lambda lead, message: recorded.append(message["id"]))
+    monkeypatch.setattr(classify, "classify_text", lambda text, project: classify.QUAL_QUESTION)
+    assert tasks.process_reply(lead.id, text_message("Is VAT included?", "wamid.R")).startswith("holding")
+    assert recorded == ["wamid.R"]
+    assert WaqEvent.objects.filter(kind=WaqEvent.KIND_DIALOGUE_IN).count() == 1
+
+
+def test_not_waiting_without_a_dialogue_stays_not_waiting(w):
+    lead = make_flow_lead(w.flow, state=WaqLead.STATE_QUALIFIED)
+    assert tasks.process_reply(lead.id, text_message("hello", "wamid.X")) == "not waiting"
+    assert payloads(w.bot) == []
+
+
+def test_form_answer_without_a_dialogue_is_never_classified(w, llm):
+    lead = waiting_lead(campaign_id=w.flow.campaign_id, flow=w.flow)
+    message = {"id": "wamid.FO", "type": "interactive", "text": hooks.FORM_TEXT, "payload": "waq:form",
+               "form": {"day": "2026-12-11"}}
+    assert tasks.process_reply(lead.id, message) == "ignored"
+    assert llm.seen == []
+    lead.refresh_from_db()
+    assert lead.state == WaqLead.STATE_CONFIRMATION_SENT
+    assert payloads(w.bot) == []  # no clarifying question either
+    assert comments_of(w.bot) == ["AI: ответ формы вне прогрева"]
+    assert not WaqDialogue.objects.exists()
+
+
+def test_fallback_rechecks_the_state_before_the_old_answer(w):
+    dialogue = dialogue_for(w.flow, state=WaqDialogue.STATE_OPERATOR)
+    assert warmup._fallback(dialogue, WaqLead.objects.get(pk=dialogue.lead_id), "test", None) == "silent"
+    assert payloads(w.bot) == [] and comments_of(w.bot) == []
+
+
+def test_dialogue_window_counts_from_metas_time_of_yes(w):
+    lead = waiting_lead(campaign_id=w.flow.campaign_id, flow=w.flow, payload=dict(SALALAH_VILLA))
+    sent = timezone.now() - timedelta(minutes=30)
+    tasks.process_reply(lead.id, {"id": "wamid.Y", "type": "button", "payload": "waq:yes", "text": "x",
+                                  "timestamp": str(int(sent.timestamp()))})
+    dialogue = WaqDialogue.objects.get(lead=lead)
+    assert abs((dialogue.last_inbound_at - sent).total_seconds()) < 2
+    assert dialogue.started_at == dialogue.last_inbound_at
+
+
+def test_old_code_can_still_insert_a_flow(db):
+    """db_default: an INSERT that knows nothing of the warmup columns works."""
+    from django.db import connection
+
+    from separator.waq.models import WaqFlow
+
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "INSERT INTO waq_waqflow (campaign_id, name, enabled, responsible_user_id, qualified_stage_id, "
+            "project_fallback, reply_qual, reply_qual_question, reply_bot, reply_not_me, reply_stop, reply_who, "
+            "reply_company, reply_clarify, test_phones, notify_bitrix_user_id, notify_telegram, "
+            "notify_telegram_chat_id, trace_until) VALUES ('90000000077', '', false, NULL, '', '', '', '', '', '', "
+            "'', '', '', '', '', NULL, false, '', NULL)"
+        )
+    flow = WaqFlow.objects.get(campaign_id="90000000077")
+    assert flow.warmup_enabled is False and flow.warmup_script == {} and flow.warmup_dialogue_days == 7
+    assert flow.warmup_call_flow_mode == "published" and flow.warmup_nudge_after_min == 1230

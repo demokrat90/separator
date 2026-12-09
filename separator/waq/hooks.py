@@ -448,33 +448,95 @@ def handle_template_status(value):
 
 # Commands to the connector, not messages to the customer (separator/bitrix/utils.py).
 OPERATOR_COMMANDS = ("#wa_block", "#wa_unblock")
+BLOCK_COMMAND = "#wa_block"
+# The latest operator messages of a number, for a dialogue that is created
+# after them (warmup.start checks it before the carousel).
+OPERATOR_SEEN_SECONDS = 15 * 60
+OPERATOR_SEEN_KEEP = 10
+
+
+def operator_seen_key(phone):
+    return f"waq:op:{phone}"
+
+
+def _remember_operator(customer, user, now):
+    """[(iso time, user id)] of the number's latest operator messages in the
+    shared cache. A cache error only loses the check. Never raises."""
+    try:
+        from django.core.cache import cache
+
+        key = operator_seen_key(customer)
+        seen = cache.get(key)
+        seen = seen if isinstance(seen, list) else []
+        seen = ([[now.isoformat(), user]] + seen)[:OPERATOR_SEEN_KEEP]
+        cache.set(key, seen, OPERATOR_SEEN_SECONDS)
+    except Exception as exc:
+        logger.error("waq: operator message not remembered: %s", type(exc).__name__)
+
+
+def operator_messages_since(phone, since, ignore_ids=()):
+    """True if a Bitrix user (not in ignore_ids) wrote to the number after
+    `since`, by the cache of the operator hook. Never raises."""
+    try:
+        from datetime import datetime
+
+        from django.core.cache import cache
+
+        for when, user in cache.get(operator_seen_key(phone)) or []:
+            if user and user not in ignore_ids and datetime.fromisoformat(when) > since:
+                return True
+    except Exception as exc:
+        logger.error("waq: operator messages not read: %s", type(exc).__name__)
+    return False
+
+
+def _real_user(bitrix_user_id):
+    """The Bitrix user id as text, or '' for none / 0 (the line's own
+    automatic messages: greeting, rating request...)."""
+    user = "" if bitrix_user_id in (None, "") else str(bitrix_user_id).strip()
+    return "" if user in ("0", "") else user
 
 
 def handle_operator_message(chat, bitrix_user_id=None, has_content=True, command=""):
     """A Bitrix user wrote to the customer in the open line (ONIMCONNECTORMESSAGEADD,
-    waba connector): the warmup dialogues of the number end (state operator).
+    waba connector).
 
-    Not a takeover: an empty message, a #wa_block / #wa_unblock command, a user
-    listed in the flow's warmup_operator_ignore_ids (robots). The bot's own
-    lines in the open line go through imconnector.send.messages (as the
-    customer's side of the chat) and never arrive here.
+    - a message of a person (a user id that is not empty, not 0 and not in the
+      flow's warmup_operator_ignore_ids) ends the number's answering warmup
+      dialogues (state operator) and is remembered for 15 minutes in the cache
+      (a dialogue created right after it must not start: warmup.start);
+    - #wa_block stops them (state stopped: the number is blocked), nothing is
+      sent to the customer; #wa_unblock changes nothing;
+    - empty messages and messages without a user (the line's automatic
+      greeting, a rating request) are not a takeover.
+    The bot's own lines in the open line go through imconnector.send.messages
+    (as the customer's side of the chat) and never arrive here.
 
     One SELECT of the number's answering dialogues; the rows are taken with
     SKIP LOCKED, so the hook never waits on a dialogue whose message is being
     sent - those are handed to the waq worker. No HTTP; never raises.
     """
     try:
-        if not has_content or (command or "").strip().lower() in OPERATOR_COMMANDS:
-            return "not a takeover"
+        command = (command or "").strip().lower()
         customer = normalize_phone(chat)
         if not customer:
             return "no phone"
+        user = _real_user(bitrix_user_id)
+        if command == BLOCK_COMMAND:
+            state, reason = "stopped", "blocked"
+        elif command in OPERATOR_COMMANDS or not has_content:
+            return "not a takeover"
+        elif not user:
+            return "no user"
+        else:
+            state, reason = "operator", "operator"
         from django.db import transaction
 
         from .models import WaqDialogue, WaqEvent
 
-        user = "" if bitrix_user_id in (None, "") else str(bitrix_user_id).strip()
         now = timezone.now()
+        if state == "operator":
+            _remember_operator(customer, user, now)
         with transaction.atomic():
             rows = list(
                 WaqDialogue.objects.filter(phone=customer, state__in=WaqDialogue.ANSWERING_STATES)
@@ -483,7 +545,11 @@ def handle_operator_message(chat, bitrix_user_id=None, has_content=True, command
             )
             if not rows:
                 return "no dialogue"
-            targets = [row for row in rows if row.flow is None or user not in row.flow.operator_ignore_ids()]
+            targets = [
+                row
+                for row in rows
+                if state == "stopped" or row.flow is None or user not in row.flow.operator_ignore_ids()
+            ]
             if not targets:
                 return "ignored user"
             ids = [row.id for row in targets]
@@ -493,20 +559,25 @@ def handle_operator_message(chat, bitrix_user_id=None, has_content=True, command
                 .values_list("id", flat=True)
             )
             if free:
-                WaqDialogue.objects.filter(pk__in=free).update(state=WaqDialogue.STATE_OPERATOR, operator_at=now)
+                stamp = {"operator_at": now} if state == "operator" else {"stopped_at": now}
+                WaqDialogue.objects.filter(pk__in=free).update(state=state, **stamp)
                 for row in targets:
                     if row.id in free:
                         WaqEvent.objects.create(
                             lead_id=row.lead_id,
                             kind=WaqEvent.KIND_OPERATOR,
-                            data={"deal_id": row.deal_id, "bitrix_user_id": user},
+                            data={"deal_id": row.deal_id, "bitrix_user_id": user, "state": state},
                         )
+                        if state == "operator":
+                            from . import trace
+
+                            trace.emit_for(row.lead_id, row.flow, trace.operator_line(user))
         busy = [dialogue_id for dialogue_id in ids if dialogue_id not in free]
         if busy:
             from . import tasks
 
-            publish(tasks.warmup_operator, [busy])
-        return "operator"
+            publish(tasks.warmup_operator, [busy, state, user])
+        return reason
     except Exception as exc:
         logger.error("waq: operator hook failed: %s", type(exc).__name__)
         return "error"

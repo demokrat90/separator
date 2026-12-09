@@ -107,6 +107,26 @@ def emit(lead, text):
         logger.error("waq: trace line not scheduled: %s", alerts.error_brief(exc))
 
 
+OPERATOR_TOOK_OVER = "оператор {user} написал клиенту — бот в этом диалоге замолчал"
+
+
+def operator_line(user):
+    return OPERATOR_TOOK_OVER.format(user=user or "—")
+
+
+def emit_for(lead_id, flow, text):
+    """emit() for a lead known by id and its (already loaded) flow: no query.
+    Never raises."""
+    try:
+        if flow is None or flow.trace_until is None or timezone.now() >= flow.trace_until:
+            return
+        if not (flow.notify_telegram and (flow.notify_telegram_chat_id or "").strip()):
+            return
+        transaction.on_commit(lambda: _queue(lead_id, text))
+    except Exception as exc:
+        logger.error("waq: trace line not scheduled: %s", alerts.error_brief(exc))
+
+
 def _queue(lead_id, text):
     try:
         from . import hooks, tasks
