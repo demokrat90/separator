@@ -97,6 +97,13 @@ class Command(BaseCommand):
             if stock != flow.warmup_homes:
                 updates["warmup_homes"] = stock
                 report += ["warmup_homes:", *_describe_homes(flow.warmup_homes, stock)]
+        if "warmup_script" in updates or "warmup_homes" in updates:
+            # The prices quoted in the nodes must exist in the stock being loaded.
+            errors = homes.stock_placeholder_problems(
+                updates.get("warmup_script", flow.warmup_script), updates.get("warmup_homes", flow.warmup_homes)
+            )
+            if errors:
+                raise CommandError("script and stock do not fit:\n" + "\n".join(f"  {e}" for e in errors))
         for option, field in (("facts", "warmup_facts"), ("banned", "warmup_banned")):
             if options[option]:
                 text = _read(options[option], f"--{option}").strip()

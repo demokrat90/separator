@@ -70,7 +70,7 @@ _WEEKDAYS = (
 )
 TIME_SURE = re.compile(
     r"\b(?:today|tonight|tomorrow|tmrw|tmr|morning|afternoon|evening|noon|midday|lunch\s*time|after\s+lunch"
-    r"|right\s+now|" + _WEEKDAYS + r")\b"
+    r"|now|right\s+now|" + _WEEKDAYS + r")\b"
     r"|\b\d{1,2}\s*:\s*\d{2}\b"  # 10:30
     r"|\b\d{1,2}\.(?:00|15|30|45)\b"  # 15.00 (not a price like 1.25)
     r"|\b\d{1,2}\s*(?:am|pm|a\.m\.|p\.m\.|h|hrs|o'?clock)(?![a-z])"  # 3pm, 10 am, 15h
@@ -104,6 +104,13 @@ TZ_NAMED = re.compile(
 )
 # A {slot} longer than this (or cut) is not repeated: booked_slot_long.
 SLOT_SHORT_MAX = 40
+# "Not now", "not right now", "not yet", "maybe later": a no, taken out of
+# the text before it is read ("Not now, Thursday 3pm" is still a time).
+NOT_A_TIME = re.compile(
+    r"\bnot\s+(?:right\s+)?now\b|\bnot\s+(?:yet|ready|interested)\b|\bno\s+thanks?\b"
+    r"|\bmaybe\s+later\b|\bне\s+сейчас\b|\bпока\s+нет\b|\bне\s+готов",
+    re.IGNORECASE,
+)
 # {slot} sits inside *bold* in booked_slot: one line, no WhatsApp markup, short.
 SLOT_MAX = 80
 SLOT_SAID_MAX = 500  # the customer's own words in the booking and the comment
@@ -160,6 +167,7 @@ class Context:
     flow: object
     script: dict
     cfg: WaqSettings
+    caption_values: dict = field(default_factory=dict)  # {other_resort} for a one-home other coast
 
 
 def _queue(task, args, countdown=None):
@@ -212,7 +220,8 @@ def tz_label(script, phone):
 
 
 def _base_values(ctx):
-    return {"tz": tz_label(ctx.script, ctx.lead.phone)}
+    """Every node: {tz} and the stock's prices ({usd_<id>}..., homes.stock_values)."""
+    return {**homes.stock_values(ctx.flow.warmup_homes), "tz": tz_label(ctx.script, ctx.lead.phone)}
 
 
 def _card_values(ctx, card):
@@ -225,12 +234,32 @@ def _card_values(ctx, card):
 # --------------------------------------------------------------- message build
 
 
-def _reply_buttons(node_id, node):
+SEEN_NODES_MAX = 50
+
+
+def _reply_buttons(node_id, node, dialogue=None, script=None):
+    """The node's buttons for this dialogue: a topic already read (or this
+    node itself) gives its place to the first unread topic of the bridge, or
+    is dropped; "Show other coast" is dropped once both resorts were shown.
+    A button keeps its index in the node (an @slot title is read by it)."""
+    seen = set(getattr(dialogue, "seen_nodes", None) or []) | {node_id}
+    both_shown = len(set(getattr(dialogue, "communities_shown", None) or [])) >= 2
+    topic_list = scenario.topics(script or {})
+    topic_ids = {go for go, _title in topic_list}
+    raw = [b for b in node.get("buttons") or [] if isinstance(b, dict)]
+    taken = {b["go"] for b in raw}
     result = []
-    for index, button in enumerate(node.get("buttons") or []):
-        result.append(
-            {"id": scenario.go_button_id(button["go"], index), "title": button["title"], "node": node_id}
-        )
+    for index, button in enumerate(raw):
+        go, title = button["go"], button["title"]
+        if go == scenario.ACTION_OTHER_COAST and both_shown:
+            continue
+        if go in topic_ids and go in seen:
+            unread = next(((t, n) for t, n in topic_list if t not in seen and t not in taken), None)
+            if unread is None:
+                continue
+            go, title = unread
+            taken.add(go)
+        result.append({"id": scenario.go_button_id(go, index), "title": title, "node": node_id})
     return result
 
 
@@ -293,7 +322,7 @@ def node_message(ctx, node_id, values=None, tidy=False):
         raise scenario.Misconfigured(f"node {node_id}: empty text")
     if len(text) > scenario.BODY_MAX:
         raise scenario.Misconfigured(f"node {node_id}: {len(text)} chars after filling, max {scenario.BODY_MAX}")
-    buttons = _reply_buttons(node_id, node)
+    buttons = _reply_buttons(node_id, node, ctx.dialogue, ctx.script)
     if buttons:
         payload = {
             "messaging_product": "whatsapp",
@@ -382,8 +411,13 @@ def usable_cards(ctx, cards):
 
 
 def _card_buttons(carousel, card):
+    """The two card buttons; the plan button's title may differ by resort
+    (button_pdf_by_resort): Meta asks only for the same number and type of
+    buttons on every card of a carousel."""
+    by_resort = carousel.get("button_pdf_by_resort") if isinstance(carousel.get("button_pdf_by_resort"), dict) else {}
+    pdf_title = by_resort.get(card.community) or carousel["button_pdf"]
     return [
-        {"id": f"{scenario.PDF_PREFIX}{card.card_id}", "title": carousel["button_pdf"], "node": ""},
+        {"id": f"{scenario.PDF_PREFIX}{card.card_id}", "title": pdf_title, "node": ""},
         {"id": f"{scenario.BOOK_PREFIX}{card.card_id}", "title": carousel["button_call"], "node": ""},
     ]
 
@@ -417,11 +451,37 @@ def carousel_message(ctx, cards_with_text, caption):
     return Message(payload, f"{caption}\nКарусель: {listing}", "interactive", cards=[c for c, _t in cards_with_text])
 
 
-def single_message(ctx, card, media_id):
-    """One home: its image (as an uploaded JPEG; none if the upload failed),
-    single_caption with the card fields and the two card buttons."""
+def single_text(ctx, card, caption_key="caption"):
+    """The text of a one-home message. "matches directly" (single_caption)
+    only when the home is what the answers asked for (caption_key "caption");
+    the closest one: single_closest_caption if the script has it, else - as
+    for the other coast - the carousel's caption for that case, then the
+    card's own text. {price_from}: the configured word before a "from" price."""
     carousel = scenario.carousel(ctx.script)
-    text = scenario.tidy_card_text(scenario.render(carousel["single_caption"], _card_values(ctx, card))).strip()
+    values = {**_card_values(ctx, card), "price_from": _price_from(carousel, card)}
+    if caption_key == "caption":
+        template = carousel["single_caption"]
+    elif caption_key == "closest_caption" and (carousel.get("single_closest_caption") or "").strip():
+        template = carousel["single_closest_caption"]
+    else:
+        body, problem = homes.card_body(card, carousel)
+        if problem:
+            raise scenario.Misconfigured(problem)
+        caption = scenario.render(carousel.get(caption_key) or "", ctx.caption_values or {}).strip()
+        return f"{caption}\n\n{body}".strip()
+    return scenario.tidy_card_text(scenario.render(template, values)).strip()
+
+
+def _price_from(carousel, card):
+    word = carousel.get("price_from_word")
+    return "" if card.exact or not isinstance(word, str) else word
+
+
+def single_message(ctx, card, media_id, caption_key="caption"):
+    """One home: its image (as an uploaded JPEG; none if the upload failed),
+    its text (single_text) and the two card buttons."""
+    carousel = scenario.carousel(ctx.script)
+    text = single_text(ctx, card, caption_key)
     if len(text) > scenario.BODY_MAX:
         raise scenario.Misconfigured(f"single_caption: {len(text)} chars, max {scenario.BODY_MAX}")
     buttons = _card_buttons(carousel, card)
@@ -541,6 +601,9 @@ def dialogue_send(dialogue_id, build, *, states=WaqDialogue.ANSWERING_STATES, ig
             dialogue.last_out_at = timezone.now()
             dialogue.last_node = (message.node or "")[:64]
             update = ["last_out_at", "last_node"]
+            if message.node and message.node not in (dialogue.seen_nodes or []):
+                dialogue.seen_nodes = (list(dialogue.seen_nodes or []) + [message.node])[-SEEN_NODES_MAX:]
+                update.append("seen_nodes")
             if message.buttons:
                 _remember_buttons(dialogue, message.buttons)
                 update.append("last_buttons")
@@ -657,7 +720,8 @@ def _send_cards(dialogue_id, good, caption_key, caption_values=None):
 
     def build(ctx):
         if len(good) == 1:
-            return single_message(ctx, good[0][0], media_id)
+            ctx.caption_values = caption_values or {}
+            return single_message(ctx, good[0][0], media_id, caption_key)
         caption = scenario.render(scenario.carousel(ctx.script)[caption_key], caption_values or {}).strip()
         return carousel_message(ctx, good, caption)
 
@@ -863,9 +927,10 @@ def match_button(last_buttons, text):
 
 
 def looks_like_time(text):
-    """The text names a day or a time (TIME_SURE), or a date while not being
-    a question (TIME_MAYBE)."""
-    text = text or ""
+    """The text names a day or a time (TIME_SURE: "call me now" too), or a
+    date while not being a question (TIME_MAYBE: "Can I move in next week?"
+    is not a time); a "not now" is no time (NOT_A_TIME, taken out first)."""
+    text = NOT_A_TIME.sub(" ", text or "")
     if TIME_SURE.search(text):
         return True
     return "?" not in text and bool(TIME_MAYBE.search(text))

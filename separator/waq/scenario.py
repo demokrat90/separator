@@ -91,7 +91,8 @@ CAROUSEL_PLACEHOLDERS = {
     "caption": frozenset(),
     "closest_caption": frozenset(),
     "other_coast_caption": frozenset({"other_resort"}),
-    "single_caption": frozenset(CARD_FIELDS),
+    "single_caption": frozenset(CARD_FIELDS + ("price_from",)),
+    "single_closest_caption": frozenset(CARD_FIELDS + ("price_from",)),
     "card_body_from": frozenset(CARD_FIELDS),
     "card_body_exact": frozenset(CARD_FIELDS),
     "handover_ready": frozenset(),
@@ -117,7 +118,11 @@ FLOW_DATA_PLACEHOLDERS = frozenset({"tz", "min_date", "max_date"})
 DEFAULT_BRIDGE_DELAY = 7
 DEFAULT_HOME_LABEL = "{title} · {resort_short}"
 
-PLACEHOLDER_RE = re.compile(r"\{([a-z_]+)\}")
+PLACEHOLDER_RE = re.compile(r"\{([a-z][a-z0-9_]*)\}")
+# Prices from the stock in a node text ({usd_salalah_10}, {omr_min_jebel_sifah},
+# {keys_salalah_09}: homes.stock_values); whether the stock has them is
+# checked against the stock (homes.stock_placeholder_problems) and at send.
+STOCK_PLACEHOLDER_RE = re.compile(r"^(?:usd|omr|keys)_[a-z0-9_]+$")
 
 
 class Misconfigured(Exception):
@@ -199,6 +204,18 @@ def slot_ask_nodes(script):
     return found
 
 
+def topics(script):
+    """The topics of the dialogue: the bridge's buttons going to a node, in
+    their order, as (node, title)."""
+    bridge = nodes(script).get("bridge") or {}
+    all_nodes = nodes(script)
+    return [
+        (button["go"], button["title"])
+        for button in bridge.get("buttons") or []
+        if isinstance(button, dict) and isinstance(button.get("go"), str) and button["go"] in all_nodes
+    ]
+
+
 def go_button_id(go, index):
     """The reply-button id of a node button. @slot buttons carry their index:
     the title is restored from the node, never from the id."""
@@ -210,7 +227,7 @@ def go_button_id(go, index):
 # ------------------------------------------------------------------ validation
 
 
-def _check_text(errors, where, value, limit, allowed, required=True):
+def _check_text(errors, where, value, limit, allowed, required=True, stock=False):
     if not isinstance(value, str):
         errors.append(f"{where}: must be a text")
         return
@@ -219,6 +236,8 @@ def _check_text(errors, where, value, limit, allowed, required=True):
     if len(value) > limit:
         errors.append(f"{where}: {len(value)} chars, max {limit}")
     unknown = placeholders(value) - set(allowed)
+    if stock:
+        unknown = {name for name in unknown if not STOCK_PLACEHOLDER_RE.match(name)}
     if unknown:
         errors.append(f"{where}: unknown placeholder(s) {', '.join('{' + name + '}' for name in sorted(unknown))}")
 
@@ -248,12 +267,24 @@ def _validate_carousel(errors, value):
                 errors.append(f"carousel.{key}: more than {CARD_NEWLINES_MAX} line breaks")
     if "closest_caption" in value:
         _check_text(errors, "carousel.closest_caption", value["closest_caption"], BODY_MAX, frozenset())
+    if "single_closest_caption" in value:
+        _check_text(
+            errors, "carousel.single_closest_caption", value["single_closest_caption"], BODY_MAX,
+            CAROUSEL_PLACEHOLDERS["single_closest_caption"],
+        )
     if "home_label" in value:
         _check_text(errors, "carousel.home_label", value["home_label"], 200, CAROUSEL_PLACEHOLDERS["home_label"])
     if "price_from_word" in value:
         # The word put before a "from" price in the plan nodes ({price_from}); may end with a space.
         if not isinstance(value["price_from_word"], str) or len(value["price_from_word"]) > 20 or placeholders(value["price_from_word"]):
             errors.append("carousel.price_from_word: a short text without placeholders")
+    by_resort = value.get("button_pdf_by_resort", {})
+    if not isinstance(by_resort, dict):
+        errors.append("carousel.button_pdf_by_resort: must map a community to a button title")
+    else:
+        for community, title in by_resort.items():
+            if not is_comment(community):
+                _check_title(errors, f"carousel.button_pdf_by_resort.{community}", title)
     if "max_cards" in value:
         cards = value["max_cards"]
         if not isinstance(cards, int) or isinstance(cards, bool) or not CARDS_MIN <= cards <= CARDS_MAX:
@@ -283,7 +314,9 @@ def _validate_carousel(errors, value):
 def _validate_node(errors, node_id, node, all_nodes):
     where = f"nodes.{node_id}"
     text = node.get("text", "")
-    _check_text(errors, f"{where}.text", text, BODY_MAX, NODE_PLACEHOLDERS, required=node_id not in EMPTY_TEXT_ALLOWED)
+    _check_text(
+        errors, f"{where}.text", text, BODY_MAX, NODE_PLACEHOLDERS, required=node_id not in EMPTY_TEXT_ALLOWED, stock=True
+    )
     buttons = node.get("buttons", [])
     if buttons is None:
         buttons = []

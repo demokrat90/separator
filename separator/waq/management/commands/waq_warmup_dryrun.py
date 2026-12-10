@@ -119,6 +119,7 @@ class Command(BaseCommand):
         script = flow.warmup_script if isinstance(flow.warmup_script, dict) else {}
         common = [f"script: {e}" for e in scenario.validate(script)]
         common += [f"homes: {e}" for e in homes.validate_stock(flow.warmup_homes)]
+        common += [f"script: {e}" for e in homes.stock_placeholder_problems(script, flow.warmup_homes)]
         summary = [
             f"# warmup dry run · campaign {flow.campaign_id} · {today.isoformat()}",
             "",
@@ -155,6 +156,9 @@ class Command(BaseCommand):
                 text = ((plan.get("node") or {}).get("readable") or "(not built)").replace("\n", "\n  > ")
                 summary.append(f"- first card {plan['card']}: {plan['attachment']}, then {plan.get('node_id')}:\n  > {text}")
             summary.append(f"- other coast: {result.get('other_coast', {}).get('community') or '—'}")
+            for label, titles in (result.get("buttons_after") or {}).items():
+                shown_titles = " ".join(f"[{t}]" for t in titles) if isinstance(titles, list) else titles
+                summary.append(f"- buttons, {label}: {shown_titles or '(none)'}")
             for key, label in (("typed_after_call", "Choose call time"), ("typed_after_card_call", "Book a call")):
                 typed = result.get(key)
                 if not typed or not typed.get("asked_node"):
@@ -223,7 +227,13 @@ class Command(BaseCommand):
             carousel["reply_qual"] = flow.reply_qual
         elif len(good) == 1:
             carousel["kind"] = "single"
-            message = attempt("single", lambda: warmup.single_message(ctx, good[0][0], f"<media id of {good[0][0].home['card_image']} as JPEG>"))
+            carousel["caption_key"] = warmup.caption_key(script, exact)
+            message = attempt(
+                "single",
+                lambda: warmup.single_message(
+                    ctx, good[0][0], f"<media id of {good[0][0].home['card_image']} as JPEG>", carousel["caption_key"]
+                ),
+            )
             carousel["message"] = _message_dump(message) if message else None
         else:
             carousel["kind"] = "carousel"
@@ -255,6 +265,7 @@ class Command(BaseCommand):
         result["nodes"] = nodes
         result["bridge"] = nodes.get("bridge")
         result["nudge"] = nodes.get("nudge")
+        result["buttons_after"] = self._buttons_after(ctx, script, sample_values, sorted({c.community for c, _ in good}))
 
         community = homes.other_community(
             flow.warmup_homes, payload, sorted({c.community for c, _ in good}), [c.card_id for c, _ in good]
@@ -307,6 +318,35 @@ class Command(BaseCommand):
             )
             result["typed_after_card_call"] = self._typed(ctx, flow, phone, asked, first, attempt)
         result["problems"] = problems
+        return result
+
+    @staticmethod
+    def _buttons_after(ctx, script, values, shown):
+        """Node buttons as this dialogue would get them: a topic already read
+        gives its place to an unread one; no "Show other coast" once both
+        resorts were in the carousel."""
+        result = {}
+        topic_ids = [go for go, _title in scenario.topics(script)]
+        cases = [("coasts after the carousel", "coasts", [])]
+        for node_id in topic_ids:
+            read = [t for t in topic_ids if t != node_id]
+            cases.append((f"{node_id} after {' and '.join(read[:1])}", node_id, read[:1]))
+        cases.append(("plan after every topic", "plan", topic_ids))
+        saved = (ctx.dialogue.seen_nodes, ctx.dialogue.communities_shown)
+        try:
+            for label, node_id, read in cases:
+                if node_id not in scenario.nodes(script):
+                    continue
+                ctx.dialogue.seen_nodes = list(read)
+                ctx.dialogue.communities_shown = list(shown)
+                try:
+                    message = warmup.node_message(ctx, node_id, values, tidy=node_id in ("plan", "plan_missing"))
+                except scenario.Misconfigured as exc:
+                    result[label] = f"(not built: {exc})"
+                    continue
+                result[label] = [b["title"] for b in message.buttons]
+        finally:
+            ctx.dialogue.seen_nodes, ctx.dialogue.communities_shown = saved
         return result
 
     @staticmethod

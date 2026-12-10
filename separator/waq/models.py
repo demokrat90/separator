@@ -204,6 +204,11 @@ class WaqFlow(models.Model):
             problems = homes.validate_stock(self.warmup_homes)
             if problems:
                 errors["warmup_homes"] = problems
+        if "warmup_script" not in errors and isinstance(self.warmup_script, dict) and self.warmup_script:
+            # Prices quoted in the nodes ({usd_<id>}...) must exist in the stock.
+            problems = homes.stock_placeholder_problems(self.warmup_script, self.warmup_homes)
+            if problems:
+                errors["warmup_script"] = problems
         if self.warmup_nudge_after_min >= self.warmup_nudge_before_min:
             errors["warmup_nudge_before_min"] = ["must be later than warmup_nudge_after_min"]
         if self.warmup_nudge_before_min >= 24 * 60:
@@ -542,6 +547,9 @@ class WaqDialogue(models.Model):
     # attachment or a model answer): a typed day and time right after a node
     # asking for one (the call fallback) is a call request.
     last_node = models.CharField(max_length=64, blank=True, default="")
+    # The script nodes the customer has been sent: a topic already read is
+    # not offered again (its button goes to an unread topic).
+    seen_nodes = models.JSONField(default=list, blank=True)
 
     class Meta:
         indexes = [models.Index(fields=["phone", "state"], name="waq_dialogue_phone_state")]

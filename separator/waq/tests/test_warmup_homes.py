@@ -61,20 +61,80 @@ def test_1361_sifah_unknown_type_one_card_per_record(stock):
     assert all(not card.exact for card in cards)  # every Sifah record is "from"
 
 
-def test_1365_salalah_villa_every_record_first_then_lots_by_price(stock):
-    cards = homes.pick(stock, quiz(1365))
-    assert len(cards) == 10
-    # Each matching record keeps a card (the 4-bedroom villas 08 and 09 are
-    # not crowded out by the twin villa lots), the rest are the cheapest lots.
-    assert ids(cards) == [f"salalah-10~{n}" for n in range(7)] + ["salalah-06~0", "salalah-08", "salalah-09"]
-    assert all(card.community == "hawana-salalah" for card in cards)
-    assert [card.usd for card in cards] == sorted(card.usd for card in cards)
-    # A variant has its exact price; the record without variants keeps its own.
-    assert cards[0].exact and cards[0].usd == 294862 and cards[0].label == "190 m² garden"
+def test_1365_salalah_villa_is_the_villas_one_card_per_home_type(stock):
+    """10.12: "Villa" is not a twin villa (the Salalah quiz asks them apart);
+    one card per home type, so seven lots of one type no longer fill the carousel."""
+    cards, exact = homes.pick_with_match(stock, quiz(1365))
+    assert exact and ids(cards) == ["salalah-06", "salalah-08", "salalah-09"]
+    assert all(card.variant is None for card in cards)
+    assert not cards[0].exact and cards[0].usd == 605652  # "from" the cheapest lot
 
 
-def test_1367_sifah_villa_takes_detached_and_villa(stock):
-    assert ids(homes.pick(stock, quiz(1367))) == ["sifah-olive-farms", "sifah-raya"]
+def test_1367_sifah_villa_is_raya_only(stock):
+    cards, exact = homes.pick_with_match(stock, quiz(1367))
+    assert exact and ids(cards) == ["sifah-raya"]
+
+
+def test_one_home_type_shows_its_lots_at_most_three(stock):
+    cards, exact = homes.pick_with_match(stock, {"community_slug": "hawana-salalah", "property_type": "Twin villa"})
+    assert exact and ids(cards) == ["salalah-10~0", "salalah-10~1", "salalah-10~2"]
+    assert [card.label for card in cards] == ["190 m² garden", "196 m² garden", "189 m² garden"]
+
+
+# Every answer the three quizzes can send (site, 10.12.2026): resort x type.
+QUIZ_ANSWERS = [
+    # Salalah quiz
+    ("hawana-salalah", "Chalet", ["salalah-01", "salalah-02", "salalah-04"], True),
+    ("hawana-salalah", "Twin villa", ["salalah-10~0", "salalah-10~1", "salalah-10~2"], True),
+    ("hawana-salalah", "Villa", ["salalah-06", "salalah-08", "salalah-09"], True),
+    ("hawana-salalah", "Unknown", ["salalah-01", "salalah-10", "salalah-02", "salalah-04", "salalah-06",
+                                   "salalah-08", "salalah-09"], True),
+    # Sifah quiz
+    ("jebel-sifah", "Apartment", ["sifah-heights", "sifah-solaris", "sifah-golf-lake"], True),
+    ("jebel-sifah", "Villa", ["sifah-raya"], True),
+    ("jebel-sifah", "Detached home", ["sifah-olive-farms"], True),
+    ("jebel-sifah", "Unknown", ["sifah-heights", "sifah-solaris", "sifah-golf-lake", "sifah-olive-farms",
+                                "sifah-raya"], True),
+    # Home page: a resort, then that resort's types (as above); "not sure": both resorts
+    ("", "Apartment or chalet", ["sifah-heights", "sifah-solaris", "sifah-golf-lake", "salalah-01", "salalah-02",
+                                 "salalah-04"], True),
+    ("", "Villa", ["sifah-raya", "salalah-06", "salalah-08", "salalah-09"], True),
+    ("", "Home with a walled plot", ["sifah-olive-farms"], True),
+    ("", "Unknown", None, True),
+    # Answers no quiz sends for that resort: the whole resort, as the closest
+    ("jebel-sifah", "Chalet", ["sifah-heights", "sifah-solaris", "sifah-golf-lake", "sifah-olive-farms",
+                               "sifah-raya"], False),
+    ("hawana-salalah", "Detached home", ["salalah-01", "salalah-10", "salalah-02", "salalah-04", "salalah-06",
+                                         "salalah-08", "salalah-09"], False),
+]
+
+
+@pytest.mark.parametrize("community, answer, expected, exact", QUIZ_ANSWERS)
+def test_every_quiz_answer(stock, script, community, answer, expected, exact):
+    cards, is_exact = homes.pick_with_match(stock, {"community_slug": community, "property_type": answer})
+    assert is_exact is exact
+    if expected is not None:
+        assert ids(cards) == expected
+    wanted = homes.wanted_types(answer)
+    if exact and wanted:
+        assert {card.home["type"] for card in cards} <= wanted
+    for card in cards:
+        text, problem = homes.card_body(card, scenario.carousel(script))
+        assert problem == "" and len(text) <= 160
+
+
+@pytest.mark.parametrize(
+    "answer, types",
+    [
+        ("Villa", {"villa"}), ("Twin villa", {"twin villa"}), ("Detached home", {"detached home"}),
+        ("Detached home with plot", {"detached home"}), ("Home with a walled plot", {"detached home"}),
+        ("Apartment or chalet", {"apartment", "chalet"}), ("Townhouse", {"twin villa"}),
+        ("  twin   VILLA ", {"twin villa"}), ("Villa or twin villa", {"villa", "twin villa"}),
+        ("Unknown", None), ("Not sure yet", None), ("", None), ("Penthouse", None),
+    ],
+)
+def test_wanted_types(answer, types):
+    assert homes.wanted_types(answer) == types
 
 
 @pytest.mark.parametrize("deal_id", [1353, 1361, 1365, 1367])
@@ -138,9 +198,9 @@ def test_four_bedrooms_in_salalah_are_exact(stock):
 def test_villa_ready_now_in_sifah_has_no_exact_match_closest_of_the_same_resort(stock):
     cards, exact = homes.pick_with_match(stock, what_if(91367))
     assert exact is False
-    # Fewest misses (one each), the villa types asked for first, then the
-    # ready apartments that keep the timing; never Salalah.
-    assert ids(cards) == ["sifah-olive-farms", "sifah-raya", "sifah-heights", "sifah-golf-lake"]
+    # Fewest misses (one each): the villa asked for first, then the ready
+    # apartments that keep the timing; never Salalah.
+    assert ids(cards) == ["sifah-raya", "sifah-heights", "sifah-golf-lake"]
 
 
 def test_apartment_ready_now_in_sifah_is_exact(stock):
@@ -154,7 +214,8 @@ def test_apartment_ready_now_in_sifah_is_exact(stock):
 def test_without_bedrooms_and_timing_nothing_changes(stock, deal_id, unset):
     base = quiz(deal_id)
     cards, exact = homes.pick_with_match(stock, {**base, **unset})
-    assert exact and ids(cards) == ids(homes._pick(stock, base, 10))
+    plain, plain_exact = homes._pick(stock, base, 10)
+    assert exact and plain_exact and ids(cards) == ids(plain)
 
 
 @pytest.mark.parametrize(
@@ -273,7 +334,8 @@ def test_resort_is_never_swapped(stock):
 
 
 def test_max_cards_is_respected(stock):
-    assert len(homes.pick(stock, quiz(1365), 4)) == 4
+    assert len(homes.pick(stock, {}, 4)) == 4
+    assert len(homes.pick(stock, quiz(1361), 2)) == 2
 
 
 def test_stock_problems(stock):
@@ -328,11 +390,24 @@ def test_card_fields_without_overrides(stock):
     card = homes.find_card(stock, "salalah-10~1")
     text, problem = homes.card_body(card, carousel_cfg())
     assert problem == ""
-    assert text == "One-bedroom twin villa · RESORT-S\n70 m² + 196 m² garden · KEYS 36\nEXACT 296,565 / 114,064"
-    # A garden text without a digit is not shown.
+    # 10.12: the stock wins - resort_short is the record's project.
+    assert text == "One-bedroom twin villa · Lubana Island\n70 m² + 196 m² garden · KEYS 36\nEXACT 296,565 / 114,064"
+    # A garden text without a digit is shown too ("Golf setting", "Golf or park plots").
     raya = homes.find_card(stock, "sifah-raya")
-    assert homes.card_fields(raya, carousel_cfg())["garden_or_plot"] == ""
-    assert homes.card_body(raya, carousel_cfg())[0].startswith("Single-storey villa on golf or park · RESORT-J\n183 m²")
+    assert homes.card_fields(raya, carousel_cfg())["garden_or_plot"] == " + Golf or park plots"
+    assert homes.card_body(raya, carousel_cfg())[0].startswith("Single-storey villa on golf or park · Raya\n183 m²")
+    # The site's en dashes become hyphens; without a project: resort_names.
+    record = homes.find_card(stock, "salalah-10")
+    assert homes.card_fields(record, carousel_cfg())["garden_or_plot"] == " + 183-197 m² garden"
+    bare = copy.deepcopy(stock)
+    for home in bare["homes"]:
+        home.pop("project", None)
+    assert homes.card_fields(homes.find_card(bare, "salalah-10"), carousel_cfg())["resort_short"] == "RESORT-S"
+    # No area: the garden text without " + " in front (Golf Lake: "Golf setting · Ready now").
+    golf = copy.deepcopy(stock)
+    next(h for h in golf["homes"] if h["id"] == "sifah-golf-lake")["garden"] = "Golf setting"
+    text, problem = homes.card_body(homes.find_card(golf, "sifah-golf-lake"), carousel_cfg())
+    assert problem == "" and text.split("\n")[1] == "Golf setting · READY"
 
 
 def test_variant_label_beats_the_record_override_garden(stock):

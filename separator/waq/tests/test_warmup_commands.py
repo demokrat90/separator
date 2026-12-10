@@ -46,16 +46,18 @@ def test_dryrun_on_the_four_real_leads(tmp_path, monkeypatch):
     for deal_id in (1353, 1361, 1365, 1367):
         result = json.loads((tmp_path / f"{deal_id}.json").read_text(encoding="utf-8"))
         assert result["problems"] == []
-        assert result["carousel"]["kind"] == "carousel"
         cards = result["carousel"]["cards"]
         counts[deal_id] = len(cards)
+        assert result["carousel"]["kind"] == ("single" if len(cards) == 1 else "carousel")
         assert all(card["length"] <= 160 and card["line_breaks"] <= 2 for card in cards)
-        assert result["carousel"]["message"]["payload"]["interactive"]["type"] == "carousel"
+        kind = "button" if len(cards) == 1 else "carousel"
+        assert result["carousel"]["message"]["payload"]["interactive"]["type"] == kind
         assert result["bridge"]["message"]["payload"]["interactive"]["action"]["buttons"]
         assert all(node["message"] for node in result["nodes"].values())
         assert all(b["length"] <= 20 for node in result["nodes"].values() for b in node["buttons"])
         assert "{" not in result["booked_on_sample_form"]["message"]["readable"]
-    assert counts == {1353: 6, 1361: 5, 1365: 10, 1367: 2}
+    # 10.12: one card per home type; Sifah "Villa" is Raya only (one home).
+    assert counts == {1353: 6, 1361: 5, 1365: 3, 1367: 1}
     # Nothing written.
     assert not WaqFlow.objects.exists() and not WaqLead.objects.exists()
     assert not WaqDialogue.objects.exists() and not WaqEvent.objects.exists() and not WaqMessage.objects.exists()

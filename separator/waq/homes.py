@@ -17,15 +17,37 @@ from . import scenario
 
 COMMUNITIES = ("hawana-salalah", "jebel-sifah")
 
-# Quiz text (lower case, substring) -> stock types. Data matching, not texts.
-# A townhouse is not in the stock: the closest are the attached twin villas.
+# The quiz answers the site sends (lower case) -> stock types. Data matching,
+# not texts. The quizzes keep the types apart: Salalah asks Twin villa OR
+# Villa, Sifah Villa (Raya) OR Detached home (Olive Farms, the walled-plot
+# home), the home page's "not sure" branch Apartment or chalet / Villa / Home
+# with a walled plot. A townhouse is not in the stock: the closest are the
+# attached twin villas.
+TYPE_ANSWERS = {
+    "apartment": ("apartment",),
+    "chalet": ("chalet",),
+    "apartment or chalet": ("apartment", "chalet"),
+    "twin villa": ("twin villa",),
+    "townhouse": ("twin villa",),
+    "villa": ("villa",),
+    "detached home": ("detached home",),
+    "detached home with plot": ("detached home",),
+    "home with a walled plot": ("detached home",),
+}
+# Any other text: keywords, the most specific first; a keyword found is taken
+# out of the text (a "twin villa" is not also a "villa").
 TYPE_KEYWORDS = (
+    ("walled plot", ("detached home",)),
+    ("detached", ("detached home",)),
+    ("twin villa", ("twin villa",)),
+    ("townhouse", ("twin villa",)),
     ("apartment", ("apartment",)),
     ("chalet", ("chalet",)),
-    ("townhouse", ("twin villa",)),
-    ("villa", ("villa", "twin villa", "detached home")),
+    ("villa", ("villa",)),
 )
-UNSET_TYPES = ("unknown", "not sure")
+UNSET_TYPES = ("unknown", "not sure", "not sure yet")
+# A selection of one record shows its lots as cards, at most this many.
+LOTS_MAX = 3
 
 PROBLEM_NO_STOCK = "нет стока"
 PROBLEM_STALE = "прайс старый"
@@ -210,13 +232,16 @@ def find_card(stock, card_id):
 
 def wanted_types(property_type):
     """Stock types for the quiz answer, or None if the type is not set."""
-    text = str(property_type or "").strip().lower()
+    text = re.sub(r"\s+", " ", str(property_type or "")).strip().lower()
     if not text or text in UNSET_TYPES:
         return None
+    if text in TYPE_ANSWERS:
+        return set(TYPE_ANSWERS[text])
     types = set()
     for keyword, mapped in TYPE_KEYWORDS:
         if keyword in text:
             types.update(mapped)
+            text = text.replace(keyword, " ")
     return types or None
 
 
@@ -226,6 +251,15 @@ def _cheapest_first(cards):
 
 def _per_record(homes):
     return _cheapest_first([record_card(home) for home in homes])
+
+
+def _cards_of(homes, limit):
+    """One card per record (its "from" price), so many lots of one home type
+    never crowd out the others; a selection of one record: its lots, cheapest
+    first, at most LOTS_MAX."""
+    if len(homes) == 1:
+        return _cheapest_first(variant_cards(homes[0]))[: min(limit, LOTS_MAX)]
+    return _per_record(homes)[:limit]
 
 
 def _balanced(by_community, limit):
@@ -313,17 +347,17 @@ def pick_with_match(stock, payload, limit=scenario.CARDS_MAX):
     beds = wanted_bedrooms(payload)
     months = wanted_months(payload)
     if beds is None and months is None:
-        return _pick(stock, payload, limit), True
+        return _pick(stock, payload, limit)
     house_name = str(payload.get("house_name") or "").strip().lower()
     if house_name and any(str(h.get("title") or "").strip().lower() == house_name for h in records(stock)):
         # Rule 3 on the whole stock: the house of the site's card stays first;
         # only the other cards are narrowed to the bedrooms / timing.
-        cards = _pick(stock, payload, limit)
+        cards, exact = _pick(stock, payload, limit)
         house = cards[:1] if cards and cards[0].title.strip().lower() == house_name else []
         rest = cards[len(house):]
         fitting = [card for card in rest if _misses(card.home, None, beds, months)[0] == 0]
         if fitting or house:
-            return house + fitting, True
+            return house + fitting, exact
         return rest, False
     types = wanted_types(payload.get("property_type"))
     community = str(payload.get("community_slug") or "").strip()
@@ -332,7 +366,7 @@ def pick_with_match(stock, payload, limit=scenario.CARDS_MAX):
     if exact:
         exact_ids = {h["id"] for h in exact}
         narrowed = dict(stock, homes=[h for h in records(stock) if h.get("id") in exact_ids])
-        return _pick(narrowed, payload, limit), True
+        return _pick(narrowed, payload, limit)
     ranked = sorted(candidates, key=lambda h: _misses(h, types, beds, months))
     if not ranked:
         return [], False
@@ -353,7 +387,9 @@ def pick(stock, payload, limit=scenario.CARDS_MAX):
 
 
 def _pick(stock, payload, limit):
-    """Rules 3-8 on the stock given."""
+    """Rules 3-8 on the stock given: (cards, exact). exact = every card is
+    what the answers asked for (the carousel may say "match your answers");
+    False when the answers had no match and other homes are shown."""
     homes = usable(stock)
     community = str(payload.get("community_slug") or "").strip()
     types = wanted_types(payload.get("property_type"))
@@ -367,37 +403,37 @@ def _pick(stock, payload, limit):
             same_resort = [h for h in homes if h["community"] == house["community"]]
             if valid_record(house) and not waitlist:
                 others = [h for h in same_resort if h["type"] != house.get("type")]
-                return ([record_card(house)] + _one_per_type(others))[:limit]
+                return ([record_card(house)] + _one_per_type(others))[:limit], True
+            # The house is gone (or on the waiting list): the closest are shown.
             similar = [h for h in same_resort if h["type"] == house.get("type") and h["id"] != house.get("id")]
             if similar:
-                return _per_record(similar)[:limit]
-            return _per_record([h for h in same_resort if h["id"] != house.get("id")])[:limit]
+                return _per_record(similar)[:limit], False
+            return _per_record([h for h in same_resort if h["id"] != house.get("id")])[:limit], False
 
     in_resort = [h for h in homes if h["community"] == community] if community else []
 
-    # 4. Resort and type: every lot of that type, variants as cards. Each
-    # matching record first gets its cheapest card (no type is crowded out by
-    # the many lots of another), the places left go to the other lots by price.
+    # 4. Resort and type: one card per home type of that type (a single one:
+    # its lots); none of that type: the whole resort, as the closest.
     if community and types:
         matching = [h for h in in_resort if h["type"] in types]
         if matching:
-            per_record = [_cheapest_first(variant_cards(home)) for home in matching]
-            firsts = _cheapest_first([cards[0] for cards in per_record])[:limit]
-            rest = _cheapest_first([card for cards in per_record for card in cards[1:]])
-            return _cheapest_first(firsts + rest[: max(limit - len(firsts), 0)])
-        return _per_record(in_resort)[:limit]
+            return _cards_of(matching, limit), True
+        return _per_record(in_resort)[:limit], False
 
     # 5. Resort only: one card per record.
     if community:
-        return _per_record(in_resort)[:limit]
+        return _per_record(in_resort)[:limit], True
 
-    # 6. Type only: both resorts, one card per record, balanced.
+    # 6. Type only: both resorts, one card per record, balanced; none of that
+    # type anywhere: everything, as the closest.
     if types:
         matching = [h for h in homes if h["type"] in types]
-        return _balanced(_group(matching), limit)
+        if matching:
+            return _balanced(_group(matching), limit), True
+        return _balanced(_group(homes), limit), False
 
     # 7. Nothing: the cheapest records of each resort, balanced.
-    return _balanced(_group(homes), limit)
+    return _balanced(_group(homes), limit), True
 
 
 def _group(homes):
@@ -438,14 +474,18 @@ def _thousands(value):
     return f"{int(value):,}"
 
 
-def _has_digit(text):
-    return any(ch.isdigit() for ch in text or "")
+def stock_text(value):
+    """A stock text as the cards show it: trimmed, hyphens for the site's en
+    and em dashes ("183–197 m²" -> "183-197 m²", the script's rule 3.7д)."""
+    return str(value or "").strip().replace("\u2013", "-").replace("\u2014", "-")
 
 
 def card_fields(card, carousel):
-    """The card placeholders (spec addendum B): resort_short / bua /
-    garden_or_plot from card_overrides[id] first, else from the stock; a lot
-    with a label shows its own garden (" + <label>")."""
+    """The card placeholders: from the stock - resort_short = the record's
+    project (else resort_names[community]), bua = area, garden_or_plot =
+    " + " + garden (any text: "Golf setting" too); card_overrides[id] only
+    where the script wants other words. A lot with a label shows its own
+    garden (" + <label>")."""
     home = card.home
     overrides = carousel.get("card_overrides") or {}
     override = {}
@@ -454,8 +494,8 @@ def card_fields(card, carousel):
         if isinstance(value, dict):
             override.update({k: v for k, v in value.items() if isinstance(v, str) and not scenario.is_comment(k)})
     names = carousel.get("resort_names") or {}
-    garden = str(home.get("garden") or "").strip()
-    garden_or_plot = " + " + garden if _has_digit(garden) else ""
+    garden = stock_text(home.get("garden"))
+    garden_or_plot = " + " + garden if garden else ""
     months = home.get("keys_months")
     if isinstance(months, int) and not isinstance(months, bool) and months == 0:
         handover = str(carousel.get("handover_ready") or "")
@@ -465,8 +505,8 @@ def card_fields(card, carousel):
         handover = ""
     fields = {
         "title": home["title"].strip(),
-        "resort_short": str(names.get(home["community"]) or ""),
-        "bua": str(home.get("area") or "").strip(),
+        "resort_short": stock_text(home.get("project")) or str(names.get(home["community"]) or ""),
+        "bua": stock_text(home.get("area")),
         "garden_or_plot": garden_or_plot,
         "handover_short": handover,
         "usd": _thousands(card.usd) if card.usd else None,
@@ -478,7 +518,10 @@ def card_fields(card, carousel):
     if card.label:
         lot_override = overrides.get(card.card_id) if card.variant is not None else None
         if not (isinstance(lot_override, dict) and isinstance(lot_override.get("garden_or_plot"), str)):
-            fields["garden_or_plot"] = " + " + card.label
+            fields["garden_or_plot"] = " + " + stock_text(card.label)
+    # No area: the garden text stands alone ("Golf setting", not "+ Golf setting").
+    if not fields["bua"].strip() and fields["garden_or_plot"].startswith(" + "):
+        fields["garden_or_plot"] = fields["garden_or_plot"][3:]
     return fields
 
 
@@ -521,3 +564,50 @@ def home_label(card, carousel):
 def price_line(card):
     """For the journal (Russian side, not a customer text): '$294,862'."""
     return f"${_thousands(card.usd)}" if card.usd else "—"
+
+
+# ------------------------------------------------------- prices in the nodes
+
+# {usd_<id>} {omr_<id>} {keys_<id>} of a record, {usd_min_<community>}
+# {omr_min_<community>} of a resort: prices written into a node text (3.4
+# coasts, 4.1 guide) come from the stock at send time, as on the cards.
+STOCK_PLACEHOLDER = scenario.STOCK_PLACEHOLDER_RE
+
+
+def placeholder_key(value):
+    """A stock id or community as a placeholder part: "salalah-10" -> "salalah_10"."""
+    return re.sub(r"[^a-z0-9]+", "_", str(value or "").lower()).strip("_")
+
+
+def stock_values(stock):
+    """The stock placeholders of the usable records (a sold-out record has
+    none: a node quoting it is not sent): the record's price (its "from"
+    price when it has lots), its keys_months, and each resort's cheapest."""
+    values = {}
+    cheapest = {}
+    for home in usable(stock):
+        key = placeholder_key(home["id"])
+        values[f"usd_{key}"] = _thousands(home["usd"])
+        values[f"omr_{key}"] = _thousands(home["omr"])
+        months = home.get("keys_months")
+        if isinstance(months, int) and not isinstance(months, bool) and months >= 0:
+            values[f"keys_{key}"] = str(months)
+        community = placeholder_key(home["community"])
+        if community not in cheapest or home["usd"] < cheapest[community]["usd"]:
+            cheapest[community] = home
+    for community, home in cheapest.items():
+        values[f"usd_min_{community}"] = _thousands(home["usd"])
+        values[f"omr_min_{community}"] = _thousands(home["omr"])
+    return values
+
+
+def stock_placeholder_problems(script, stock):
+    """Stock placeholders of the script's nodes that the stock cannot fill
+    (a record sold out or renamed): for the load command and the dry run."""
+    available = stock_values(stock)
+    problems = []
+    for node_id, node in scenario.nodes(script).items():
+        for name in sorted(scenario.placeholders(node.get("text") or "")):
+            if STOCK_PLACEHOLDER.match(name) and name not in available:
+                problems.append(f"nodes.{node_id}: {{{name}}} is not in the stock")
+    return problems

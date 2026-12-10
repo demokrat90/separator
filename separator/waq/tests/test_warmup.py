@@ -8,10 +8,11 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
+from django.core.exceptions import ValidationError
 from django.utils import timezone
 
 from separator.waq import agent, classify, hooks, homes, journal, notify, scenario, tasks, transcript, warmup
-from separator.waq.models import WaqDialogue, WaqEvent, WaqLead, WaqMessage, WaqPhone
+from separator.waq.models import WaqDialogue, WaqEvent, WaqFlow, WaqLead, WaqMessage, WaqPhone
 
 from .conftest import CUSTOMER, CUSTOMER_2, make_flow, make_flow_lead
 from .test_reply import bot, comments_of, interactive_tap, llm, notified, text_message, waiting_lead  # noqa: F401
@@ -194,7 +195,7 @@ def test_warmup_switched_off_or_not_a_test_number_keeps_the_old_reply(w):
 
 
 def test_start_sends_the_carousel_then_queues_the_bridge(w, django_capture_on_commit_callbacks):
-    dialogue = dialogue_for(w.flow)
+    dialogue = dialogue_for(w.flow, {**SALALAH_VILLA, "property_type": "Twin villa"})
     with django_capture_on_commit_callbacks(execute=True):
         assert warmup.start(dialogue.id) == "started"
     payload = last(w.bot)
@@ -202,7 +203,7 @@ def test_start_sends_the_carousel_then_queues_the_bridge(w, django_capture_on_co
     assert payload["type"] == "interactive" and interactive["type"] == "carousel"
     assert interactive["body"]["text"] == w.flow.warmup_script["carousel"]["caption"]
     cards = interactive["action"]["cards"]
-    assert len(cards) == 10
+    assert len(cards) == 3  # one home type: its lots, at most three
     first = cards[0]
     assert first["type"] == "button" and first["card_index"] == 0
     assert first["header"] == {"type": "image", "image": {"link": homes.find_card(w.flow.warmup_homes, "salalah-10")
@@ -248,7 +249,8 @@ def test_one_home_goes_as_an_image_message_with_the_card_buttons(w):
     [
         ({**SIFAH_VILLA, "timing": "Ready now"}, "closest_caption"),  # no exact match
         ({**SIFAH_VILLA, "property_type": "Apartment", "timing": "Ready now"}, "caption"),
-        (dict(SIFAH_VILLA), "caption"),
+        ({**SIFAH_VILLA, "property_type": "Unknown"}, "caption"),
+        ({**SIFAH_VILLA, "property_type": "Chalet"}, "closest_caption"),  # no chalets in Sifah
     ],
 )
 def test_caption_depends_on_an_exact_match(w, payload, caption_key):
@@ -1775,3 +1777,197 @@ def test_zone_not_named(slot):
 )
 def test_booked_slot_node(slot, node):
     assert warmup.booked_slot_node(load("warmup_script.json"), slot) == node
+
+
+# ------------------------------------------- 10.12: review of GPT and Gemini
+
+
+def only_available(w, keep):
+    stock = fresh_stock()
+    for home in stock["homes"]:
+        if home["id"] not in keep:
+            home["available"] = False
+    w.flow.warmup_homes = stock
+    w.flow.save()
+    return stock
+
+
+def test_one_exact_home_says_it_matches_with_from_before_a_from_price(w):
+    w.flow.warmup_script["carousel"]["single_caption"] = "MATCH {price_from}${usd} {title}"
+    w.flow.warmup_script["carousel"]["price_from_word"] = "From "
+    w.flow.save()
+    dialogue = dialogue_for(w.flow, dict(SIFAH_VILLA))  # Sifah "Villa": Raya only
+    warmup.start(dialogue.id)
+    assert body_of(last(w.bot)) == "MATCH From $516,506 Single-storey villa on golf or park"
+
+
+def test_one_closest_home_never_says_it_matches(w):
+    only_available(w, {"sifah-heights"})
+    dialogue = dialogue_for(w.flow, {**SIFAH_VILLA, "property_type": "Chalet"})  # no chalet in Sifah
+    warmup.start(dialogue.id)
+    text = body_of(last(w.bot))
+    assert text.startswith("TEST CLOSEST CAPTION: the nearest homes.\n\nFinished one-bedroom apartment")
+    assert "TEST SINGLE" not in text
+    # With its own text in the script:
+    w.flow.warmup_script["carousel"]["single_closest_caption"] = "CLOSEST ONE {title} {price_from}${usd}"
+    w.flow.save()
+    other = dialogue_for(w.flow, {**SIFAH_VILLA, "property_type": "Chalet"}, phone=CUSTOMER_2)
+    warmup.start(other.id)
+    assert body_of(last(w.bot)) == "CLOSEST ONE Finished one-bedroom apartment $169,983"
+
+
+def test_one_home_of_the_other_coast_uses_the_other_coast_caption(w):
+    only_available(w, {"salalah-06", "salalah-08", "salalah-09", "sifah-raya"})
+    dialogue = dialogue_for(w.flow)  # Salalah villas shown
+    warmup.start(dialogue.id)
+    warmup.process(dialogue.id, tap("waq:go:@other_coast", "Show other coast", "wamid.O"))
+    text = body_of(last(w.bot))
+    assert text.startswith("TEST OTHER: homes at *Jebel Sifah*.\n\nSingle-storey villa on golf or park · Raya")
+
+
+def test_plan_button_title_by_resort(w):
+    w.flow.warmup_script["carousel"]["button_pdf_by_resort"] = {"jebel-sifah": "Home details"}
+    w.flow.save()
+    dialogue = dialogue_for(w.flow, {"community_slug": "", "property_type": "Villa"})  # both resorts
+    warmup.start(dialogue.id)
+    cards = last(w.bot)["interactive"]["action"]["cards"]
+    titles = {c["action"]["buttons"][0]["quick_reply"]["id"]: c["action"]["buttons"][0]["quick_reply"]["title"]
+              for c in cards}
+    assert titles["waq:pdf:sifah-raya"] == "Home details"
+    assert titles["waq:pdf:salalah-06"] == "PDF & floor plan"
+    # Same number and type of buttons on every card (Meta's rule).
+    assert {tuple(b["type"] for b in c["action"]["buttons"]) for c in cards} == {("quick_reply", "quick_reply")}
+    bad = copy.deepcopy(w.flow.warmup_script)
+    bad["carousel"]["button_pdf_by_resort"] = {"jebel-sifah": "A title that is far too long"}
+    assert any("button_pdf_by_resort" in e for e in scenario.validate(bad))
+
+
+def test_a_read_topic_gives_its_button_to_an_unread_one(w):
+    dialogue = dialogue_for(w.flow)
+    warmup.process(dialogue.id, tap("waq:go:why", "Why Oman & rentals", "wamid.1"))
+    assert [b["reply"]["title"] for b in last(w.bot)["interactive"]["action"]["buttons"]] == [
+        "Payment & buying", "Choose call time", "Not ready yet",
+    ]
+    warmup.process(dialogue.id, tap("waq:go:pay", "Payment & buying", "wamid.2"))
+    # pay offers "Why Oman & rentals" - already read: Compare two coasts in its place.
+    payload = last(w.bot)
+    assert [b["reply"]["title"] for b in payload["interactive"]["action"]["buttons"]] == [
+        "Choose call time", "Compare two coasts", "Not ready yet",
+    ]
+    assert button_ids(payload) == ["waq:go:@call", "waq:go:coasts", "waq:go:notready"]
+    dialogue.refresh_from_db()
+    assert dialogue.seen_nodes == ["why", "pay"]
+    # The typed title of the replacement is that tap.
+    warmup.process(dialogue.id, text_message("compare two coasts", "wamid.3"))
+    assert body_of(last(w.bot)) == node_text(w.flow, "coasts")
+    # Every topic read: the plan's "Payment & buying" is dropped.
+    warmup.process(dialogue.id, tap("waq:pdf:salalah-06~0", "PDF & floor plan", "wamid.4"))
+    assert [b["reply"]["title"] for b in last(w.bot)["interactive"]["action"]["buttons"]] == [
+        "Choose call time", "Not ready yet",
+    ]
+
+
+def test_show_other_coast_is_not_offered_once_both_resorts_were_shown(w):
+    dialogue = dialogue_for(w.flow, {"community_slug": "", "property_type": "Villa"})
+    warmup.start(dialogue.id)
+    dialogue.refresh_from_db()
+    assert sorted(dialogue.communities_shown) == ["hawana-salalah", "jebel-sifah"]
+    warmup.process(dialogue.id, tap("waq:go:coasts", "Compare two coasts", "wamid.1"))
+    assert button_ids(last(w.bot)) == ["waq:go:@call", "waq:go:notready"]
+    # One resort shown: the button stays.
+    one = dialogue_for(w.flow, phone=CUSTOMER_2)
+    warmup.start(one.id)
+    warmup.process(one.id, tap("waq:go:coasts", "Compare two coasts", "wamid.2"))
+    assert button_ids(last(w.bot)) == ["waq:go:@other_coast", "waq:go:@call", "waq:go:notready"]
+
+
+def test_prices_in_a_node_come_from_the_stock(w):
+    nodes = w.flow.warmup_script["nodes"]
+    nodes["coasts"]["text"] = (
+        "Sifah from ${usd_sifah_heights} (OMR {omr_sifah_heights}); Salalah from ${usd_min_hawana_salalah}; "
+        "4BR keys in {keys_salalah_09} mo at ${usd_salalah_09}"
+    )
+    w.flow.save()
+    dialogue = dialogue_for(w.flow)
+    warmup.process(dialogue.id, tap("waq:go:coasts", "Compare two coasts", "wamid.1"))
+    assert body_of(last(w.bot)) == (
+        "Sifah from $169,983 (OMR 65,378); Salalah from $245,466; 4BR keys in 7 mo at $1,085,546"
+    )
+    # A new price sheet changes the text with the cards.
+    stock = copy.deepcopy(w.flow.warmup_homes)
+    next(h for h in stock["homes"] if h["id"] == "sifah-heights")["usd"] = 171000
+    w.flow.warmup_homes = stock
+    w.flow.save()
+    other = dialogue_for(w.flow, phone=CUSTOMER_2)
+    warmup.process(other.id, tap("waq:go:coasts", "Compare two coasts", "wamid.2"))
+    assert body_of(last(w.bot)).startswith("Sifah from $171,000")
+
+
+def test_a_price_of_a_sold_out_home_is_never_sent(w):
+    w.flow.warmup_script["nodes"]["coasts"]["text"] = "Raya from ${usd_sifah_raya}"
+    w.flow.save()
+    stock = copy.deepcopy(w.flow.warmup_homes)
+    next(h for h in stock["homes"] if h["id"] == "sifah-raya")["available"] = False
+    assert homes.stock_placeholder_problems(w.flow.warmup_script, stock) == [
+        "nodes.coasts: {usd_sifah_raya} is not in the stock"
+    ]
+    # Saving a flow whose script quotes it is refused ...
+    w.flow.warmup_homes = stock
+    with pytest.raises(ValidationError) as caught:
+        w.flow.full_clean()
+    assert "usd_sifah_raya" in str(caught.value)
+    # ... and a send (stock changed from a shell) is not made: alert + a person.
+    WaqFlow.objects.filter(pk=w.flow.pk).update(warmup_homes=stock)
+    dialogue = dialogue_for(w.flow)
+    assert warmup.process(dialogue.id, tap("waq:go:coasts", "Compare two coasts", "wamid.1")) == warmup.MISCONFIGURED
+    assert payloads(w.bot) == []
+    assert any("usd_sifah_raya" in alert for alert in w.bot.alerts)
+
+
+def test_stock_placeholders_are_valid_in_nodes_only(w):
+    script = copy.deepcopy(w.flow.warmup_script)
+    script["nodes"]["guide"]["text"] = "From ${usd_min_jebel_sifah} / {omr_salalah_10} / {keys_salalah_09}"
+    assert scenario.validate(script) == []
+    script["nodes"]["guide"]["text"] = "{price_of_salalah}"
+    assert any("unknown placeholder" in e for e in scenario.validate(script))
+    script["nodes"]["guide"]["text"] = "ok"
+    script["carousel"]["caption"] = "from ${usd_min_jebel_sifah}"
+    assert any("carousel.caption" in e for e in scenario.validate(script))
+
+
+def test_stock_values(w):
+    values = homes.stock_values(w.flow.warmup_homes)
+    assert values["usd_salalah_10"] == "294,862" and values["omr_salalah_10"] == "113,408"
+    assert values["keys_sifah_heights"] == "0" and values["keys_salalah_09"] == "7"
+    assert values["usd_min_hawana_salalah"] == "245,466" and values["usd_min_jebel_sifah"] == "169,983"
+    assert "usd_salalah_03" not in values  # sold out
+
+
+@pytest.mark.parametrize(
+    "text, slot",
+    [("call me now", True), ("Now is fine", True), ("call me right now", True), ("Can I move in next week?", False),
+     ("Not right now", False), ("not now", False), ("Not yet, maybe later", False), ("Не сейчас", False),
+     ("Not now, maybe Thursday 3pm", True), ("Not today, Thursday 3pm", True)],
+)
+def test_time_reading_after_review(text, slot):
+    assert warmup.looks_like_time(text) is slot
+
+
+def test_call_me_now_after_the_call_fallback_books(w):
+    dialogue = dialogue_for(w.flow)
+    ask_for_a_time(w, dialogue)
+    assert warmup.process(dialogue.id, text_message("call me now", "wamid.B")) == "booked (sent)"
+    assert body_of(last(w.bot)) == node_text(w.flow, "booked_slot", slot="call me now")
+    other = dialogue_for(w.flow, phone=CUSTOMER_2)
+    warmup.process(other.id, tap("waq:go:@call", "Choose call time", "wamid.ASK2"))
+    assert warmup.process(other.id, text_message("Can I move in next week?", "wamid.C")) == "holding (sent)"
+
+
+def test_holding_notifies_a_person_at_once_without_a_tap(w):
+    """3.7и: the question goes to a person with the holding message itself,
+    "Wait for reply here" is not needed for that (it only makes the bot step out)."""
+    dialogue = dialogue_for(w.flow)
+    warmup.process(dialogue.id, text_message("Is there a school nearby?", "wamid.1"))
+    assert body_of(last(w.bot)) == node_text(w.flow, "holding")
+    assert [t for _, kind, t in w.notified if kind == notify.KIND_QUESTION][0].endswith("Is there a school nearby?")
+    assert state(dialogue) == WaqDialogue.STATE_ACTIVE
