@@ -173,6 +173,11 @@ def placeholders(text):
 
 # The nodes a call request goes through (@call, "Book a call" on a card).
 CALL_NODES = ("call", "card_call")
+# Optional answers to a booking by a slot, used instead of booked_slot when
+# the script has them (warmup.booked_slot_node): a long or cut {slot} (the
+# customer's words are not repeated), a {slot} naming its own time zone.
+BOOKED_SLOT_LONG = "booked_slot_long"
+BOOKED_SLOT_OWN_TZ = "booked_slot_own_tz"
 
 
 def slot_ask_nodes(script):

@@ -30,6 +30,7 @@ SAMPLE_FORM = {"day": "2026-12-11", "time": "10:30", "format": "Zoom"}
 SAMPLE_TYPED = (
     "Thursday 3pm",
     "tomorrow after 5 pm UK time",
+    "Thursday 3pm Dubai time",
     "*Monday* 10:30\nor Tuesday morning",
     "Any time on Friday works for me, but I'd prefer the afternoon because of work - "
     "and please call on WhatsApp, not Zoom",
@@ -167,7 +168,7 @@ class Command(BaseCommand):
                     said = entry["text"].replace("\n", "\\n")
                     if entry["kind"] == "slot":
                         answer = ((entry.get("message") or {}).get("readable") or "(not built)").replace("\n", " ")
-                        summary.append(f"  - {said!r} → slot {entry['slot']!r} → {answer}")
+                        summary.append(f"  - {said!r} → slot {entry['slot']!r} → {entry['node']}: {answer}")
                     else:
                         summary.append(f"  - {said!r} → {entry['kind']}: {entry['then']}")
             problems = result["problems"][len(common):]
@@ -329,8 +330,11 @@ class Command(BaseCommand):
                 values = {"slot": value, "summary": f"{value} ({zone})"}
                 if card is not None:
                     values.update(warmup._card_values(ctx, card))
-                message = attempt(f"booked_slot for {text!r}", lambda: warmup.node_message(ctx, "booked_slot", values))
-                entry.update(slot=value, slot_length=len(value), then="booked_slot; the bot is out; deal: booked stage")
+                node_id = warmup.booked_slot_node(ctx.script, value)
+                message = attempt(f"{node_id} for {text!r}", lambda: warmup.node_message(ctx, node_id, values))
+                entry.update(
+                    slot=value, slot_length=len(value), node=node_id, then=f"{node_id}; the bot is out; deal: booked stage"
+                )
                 entry["message"] = _message_dump(message) if message else None
             elif kind == warmup.TYPED_BUTTON:
                 entry.update(button=value, then=f"the tap {value}")

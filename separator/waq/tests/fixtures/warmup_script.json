@@ -302,6 +302,14 @@
    "text": "TEST BOOKED_SLOT {slot} {tz}",
    "buttons": []
   },
+  "booked_slot_own_tz": {
+   "text": "TEST BOOKED_SLOT_OWN_TZ {slot}",
+   "buttons": []
+  },
+  "booked_slot_long": {
+   "text": "TEST BOOKED_SLOT_LONG",
+   "buttons": []
+  },
   "plan_missing": {
    "text": "TEST PLAN_MISSING *{title} ({resort_short})* - *${usd} (OMR {omr})* ({handover_short}).\n{release_line} {release_detail}\n\nTEST PLAN_MISSING END",
    "buttons": [

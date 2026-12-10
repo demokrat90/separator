@@ -1624,7 +1624,8 @@ def test_long_typed_slot_is_cut_at_a_word(w):
     slot = dialogue.booking["slot"]
     assert len(slot) <= warmup.SLOT_MAX and slot.endswith("…") and said.startswith(slot[:-1])
     assert slot == "Any time on Friday works for me, but I'd prefer the afternoon because of work…"
-    assert body_of(last(w.bot)) == node_text(w.flow, "booked_slot", slot=slot)
+    # The customer's words are not repeated back: booked_slot_long.
+    assert body_of(last(w.bot)) == node_text(w.flow, "booked_slot_long")
     assert any(said in c for c in comments_of(w.bot))
 
 
@@ -1684,3 +1685,93 @@ def test_node_id_longer_than_last_node_is_refused():
     script = load("warmup_script.json")
     script["nodes"]["n" * 65] = {"text": "x", "buttons": []}
     assert any("node id longer than 64" in e for e in scenario.validate(script))
+
+
+# ------------------------------- 10.12: the answer node by the typed {slot}
+
+
+@pytest.mark.parametrize(
+    "said, node, slot",
+    [
+        ("Thursday 3pm", "booked_slot", "Thursday 3pm"),
+        ("Thursday 3pm UK time", "booked_slot_own_tz", "Thursday 3pm UK time"),
+        ("tomorrow 15:00 GMT+4", "booked_slot_own_tz", "tomorrow 15:00 GMT+4"),
+        ("Monday 10am Dubai", "booked_slot_own_tz", "Monday 10am Dubai"),
+        ("завтра в 15 по Москве", "booked_slot_own_tz", "завтра в 15 по Москве"),
+        ("Monday or Tuesday, any time after 4 pm", "booked_slot", "Monday or Tuesday, any time after 4 pm"),
+        ("Monday or Tuesday, anytime after 4 pm please", "booked_slot_long", None),
+        # Long and naming a zone: the long answer wins.
+        ("Friday afternoon or Saturday morning, London time works best", "booked_slot_long", None),
+    ],
+)
+def test_typed_slot_picks_the_answer_node(w, said, node, slot):
+    dialogue = dialogue_for(w.flow)
+    ask_for_a_time(w, dialogue)
+    assert warmup.process(dialogue.id, text_message(said, "wamid.B")) == "booked (sent)"
+    dialogue.refresh_from_db()
+    assert dialogue.state == WaqDialogue.STATE_BOOKED
+    values = {"slot": slot} if slot else {}
+    assert body_of(last(w.bot)) == node_text(w.flow, node, **values)
+    assert len(booked_updates(w)) == 1
+    assert dialogue.booking["text"] == said
+
+
+def test_without_the_optional_nodes_every_slot_gets_booked_slot(w):
+    for node_id in ("booked_slot_own_tz", "booked_slot_long"):
+        w.flow.warmup_script["nodes"].pop(node_id)
+    w.flow.save()
+    first = dialogue_for(w.flow)
+    ask_for_a_time(w, first)
+    warmup.process(first.id, text_message("Thursday 3pm UK time", "wamid.B"))
+    assert body_of(last(w.bot)) == node_text(w.flow, "booked_slot", slot="Thursday 3pm UK time")
+    long_one = dialogue_for(w.flow, phone=CUSTOMER_2)
+    warmup.process(long_one.id, tap("waq:go:@call", "Choose call time", "wamid.ASK2"))
+    warmup.process(long_one.id, text_message("Friday afternoon or Saturday morning, London time works best", "wamid.C"))
+    assert body_of(last(w.bot)) == node_text(
+        w.flow, "booked_slot", slot="Friday afternoon or Saturday morning, London time works best"
+    )
+
+
+def test_slot_button_and_model_time_use_the_same_choice(w):
+    dialogue = dialogue_for(w.flow)
+    ask_for_a_time(w, dialogue)
+    warmup.process(dialogue.id, tap("waq:go:@slot:0", "Tomorrow morning", "wamid.B"))
+    assert body_of(last(w.bot)) == node_text(w.flow, "booked_slot", slot="Tomorrow morning")
+
+
+def test_llm_time_naming_a_zone_gets_the_own_tz_node(llm_on):
+    w = llm_on
+    w.model.answer = {"action": "book", "when": "Thursday 3pm Dubai time"}
+    dialogue = dialogue_for(w.flow)
+    warmup.process(dialogue.id, text_message("Thursday 3pm Dubai time works", "wamid.1"))
+    assert body_of(last(w.bot)) == node_text(w.flow, "booked_slot_own_tz", slot="Thursday 3pm Dubai time")
+
+
+@pytest.mark.parametrize(
+    "slot",
+    ["3pm UK time", "Dubai time", "15:00 GMT+4", "10am EST", "11:00 CET", "в 15 по Москве", "15:00 мск",
+     "3pm your time", "по лондонскому времени", "Monday London", "local time 9am"],
+)
+def test_zone_named(slot):
+    assert warmup.TZ_NAMED.search(slot)
+
+
+@pytest.mark.parametrize(
+    "slot", ["any time", "Thursday 3pm", "lunch time tomorrow", "same time tomorrow", "this time next week", "Tuesday"]
+)
+def test_zone_not_named(slot):
+    assert not warmup.TZ_NAMED.search(slot)
+
+
+@pytest.mark.parametrize(
+    "slot, node",
+    [
+        ("x" * 40, "booked_slot"),
+        ("x" * 41, "booked_slot_long"),
+        ("short…", "booked_slot_long"),
+        ("Thursday UTC", "booked_slot_own_tz"),
+        ("", "booked_slot"),
+    ],
+)
+def test_booked_slot_node(slot, node):
+    assert warmup.booked_slot_node(load("warmup_script.json"), slot) == node

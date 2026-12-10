@@ -88,6 +88,22 @@ TIME_MAYBE = re.compile(
     r"|января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря|недел|выходн",
     re.IGNORECASE,
 )
+# A {slot} that names its own time zone: booked_slot_own_tz (no "({tz})"
+# after it), if the script has that node. "any time", "lunch time" are not zones.
+_ZONE_PLACES = (
+    r"uk|british|britain|england|london|dubai|uae|emirates|abu\s+dhabi|oman|omani|muscat|gulf|saudi|riyadh|qatar"
+    r"|doha|india|indian|moscow|russia|russian|europe|european|paris|berlin|rome|cyprus|eastern|western|central"
+    r"|pacific|mountain|us|usa|new\s+york|ny|singapore|hong\s+kong|local|my|your|our"
+)
+TZ_NAMED = re.compile(
+    r"\b(?:" + _ZONE_PLACES + r")\s+time\b"
+    r"|\b(?:gmt|utc|bst|cet|cest|eet|eest|est|edt|pst|pdt|cdt|msk|gst|ist|sgt)\b"
+    r"|\b(?:dubai|london|uae|oman|muscat|moscow|uk)\b"
+    r"|мск|по\s+москв|по\s+дуба|по\s+оаэ|по\s+оман|по\s+лондон|\bпо\s+\w+\s+времени",
+    re.IGNORECASE,
+)
+# A {slot} longer than this (or cut) is not repeated: booked_slot_long.
+SLOT_SHORT_MAX = 40
 # {slot} sits inside *bold* in booked_slot: one line, no WhatsApp markup, short.
 SLOT_MAX = 80
 SLOT_SAID_MAX = 500  # the customer's own words in the booking and the comment
@@ -1185,6 +1201,20 @@ def booking_form(dialogue_id, form):
     return _book(dialogue_id, {"form": form}, "booked", {**values, "summary": summary}, summary, token_ok)
 
 
+def booked_slot_node(script, slot):
+    """The answer node to a booking by a slot: booked_slot_long for a long or
+    cut {slot} (the customer's words are not repeated; wins), booked_slot_own_tz
+    for a {slot} naming its own time zone (no "({tz})" after it), else
+    booked_slot. An optional node the script lacks is skipped."""
+    all_nodes = scenario.nodes(script)
+    slot = slot or ""
+    if (len(slot) > SLOT_SHORT_MAX or slot.endswith("…")) and scenario.BOOKED_SLOT_LONG in all_nodes:
+        return scenario.BOOKED_SLOT_LONG
+    if TZ_NAMED.search(slot) and scenario.BOOKED_SLOT_OWN_TZ in all_nodes:
+        return scenario.BOOKED_SLOT_OWN_TZ
+    return "booked_slot"
+
+
 def booking_slot(dialogue_id, slot, said=""):
     """A call request by a slot: a tapped @slot title, the model's time, or
     the customer's typed day and time (`said`: their words, kept for people
@@ -1203,11 +1233,14 @@ def booking_slot(dialogue_id, slot, said=""):
         one_line = re.sub(r"\s+", " ", said)
         if one_line != slot:
             people = f"{summary} · {SAID_LABEL}: «{one_line[:SLOT_SAID_MAX]}»"
-    return _book(dialogue_id, booking, "booked_slot", {"slot": slot, "summary": summary}, people, True)
+    return _book(
+        dialogue_id, booking, lambda script: booked_slot_node(script, slot), {"slot": slot, "summary": summary}, people, True
+    )
 
 
 def _book(dialogue_id, booking, node_id, values, summary, token_ok):
-    """A call request: booked, the answer node, the deal, a comment, people."""
+    """A call request: booked, the answer node (an id, or a function of the
+    script giving it), the deal, a comment, people."""
     now = timezone.now()
     with transaction.atomic():
         dialogue = WaqDialogue.objects.select_for_update().filter(pk=dialogue_id).first()
@@ -1229,7 +1262,7 @@ def _book(dialogue_id, booking, node_id, values, summary, token_ok):
         extra = dict(values)
         if card is not None:
             extra.update(_card_values(ctx, card))
-        return node_message(ctx, node_id, extra)
+        return node_message(ctx, node_id(ctx.script) if callable(node_id) else node_id, extra)
 
     outcome = dialogue_send(dialogue_id, build, states=(WaqDialogue.STATE_BOOKED,))
     deal_failed = _update_booked_deal(lead)

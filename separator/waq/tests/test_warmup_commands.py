@@ -114,6 +114,10 @@ def test_dryrun_shows_a_typed_time_after_choose_call_time(tmp_path):
         assert kinds["What is the payment plan?"] == "text" and kinds["STOP"] == "stop"
         first = typed["answers"][0]
         assert "Thursday 3pm" in first["message"]["readable"] and "{" not in first["message"]["readable"]
+        nodes = {entry["text"]: entry.get("node") for entry in typed["answers"]}
+        assert nodes["Thursday 3pm"] == "booked_slot"
+        assert nodes["Thursday 3pm Dubai time"] == "booked_slot_own_tz"
+        assert [n for t, n in nodes.items() if t.startswith("Any time on Friday")] == ["booked_slot_long"]
         assert all(len(e.get("slot", "")) <= 80 for e in typed["answers"])
     assert result["problems"] == []
     assert "typed after «Choose call time» (call_fallback, model off, day and time read: yes)" in (
