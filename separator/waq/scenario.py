@@ -58,6 +58,7 @@ CARD_BODY_MAX = 160
 CARD_NEWLINES_MAX = 2
 FLOW_CTA_MAX = 30
 BUTTON_ID_MAX = 256
+NODE_ID_MAX = 64  # WaqDialogue.last_node
 CARDS_MIN = 2
 CARDS_MAX = 10
 BRIDGE_DELAY_MAX = 300
@@ -168,6 +169,29 @@ def max_cards(script):
 
 def placeholders(text):
     return set(PLACEHOLDER_RE.findall(text or ""))
+
+
+# The nodes a call request goes through (@call, "Book a call" on a card).
+CALL_NODES = ("call", "card_call")
+
+
+def slot_ask_nodes(script):
+    """The nodes that ask the customer to type a day and time: each call node
+    without a form, or the fallback of a call node with a form (the text sent
+    while the form is not available). A form message itself is not one."""
+    all_nodes = nodes(script)
+    found = set()
+    for node_id in CALL_NODES:
+        node = all_nodes.get(node_id)
+        if node is None:
+            continue
+        if node.get("flow_cta"):
+            fallback = node.get("fallback")
+            if isinstance(fallback, str) and fallback in all_nodes:
+                found.add(fallback)
+        else:
+            found.add(node_id)
+    return found
 
 
 def go_button_id(go, index):
@@ -316,6 +340,8 @@ def validate(script):
         if node_id not in all_nodes:
             errors.append(f"nodes.{node_id}: missing (required)")
     for node_id, node in all_nodes.items():
+        if len(node_id) > NODE_ID_MAX:
+            errors.append(f"nodes.{node_id[:20]}...: node id longer than {NODE_ID_MAX} chars")
         _validate_node(errors, node_id, node, all_nodes)
     raw_notes = script.get("openline_notes", {})
     if not isinstance(raw_notes, dict):

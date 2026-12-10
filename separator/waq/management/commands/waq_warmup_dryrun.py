@@ -9,8 +9,10 @@ file ({"leads": [{"deal_id", "payload": {..., "phone_cc"}}]}) DIR gets
 <deal_id>.json with the payloads that would go to Graph: the carousel (each
 card: id, text, length, line breaks, image, buttons), the bridge, every node
 of the script with its buttons, the other coast, the plan of the first card,
-the call form, the booked answer on a sample form, the nudge. Problems are
-listed at the end of each file and in DIR/summary.md.
+the call form, the booked answer on a sample form, the nudge, and what
+happens to sample typed answers right after "Choose call time" and "Book a
+call" on the first card (a day and time books the call while the model is off).
+Problems are listed at the end of each file and in DIR/summary.md.
 """
 
 import json
@@ -24,6 +26,21 @@ from separator.waq import homes, scenario, warmup
 from separator.waq.models import WaqDialogue, WaqFlow, WaqLead
 
 SAMPLE_FORM = {"day": "2026-12-11", "time": "10:30", "format": "Zoom"}
+# Typed answers to "reply here with a day and time" (made up, no customer's).
+SAMPLE_TYPED = (
+    "Thursday 3pm",
+    "tomorrow after 5 pm UK time",
+    "*Monday* 10:30\nor Tuesday morning",
+    "Any time on Friday works for me, but I'd prefer the afternoon because of work - "
+    "and please call on WhatsApp, not Zoom",
+    "15 Dec",
+    "Tomorrow morning",
+    "What is the payment plan?",
+    "Is it ready by March?",
+    "Not now",
+    "STOP",
+    "are you a bot?",
+)
 
 
 def _load_json(path, option):
@@ -137,6 +154,22 @@ class Command(BaseCommand):
                 text = ((plan.get("node") or {}).get("readable") or "(not built)").replace("\n", "\n  > ")
                 summary.append(f"- first card {plan['card']}: {plan['attachment']}, then {plan.get('node_id')}:\n  > {text}")
             summary.append(f"- other coast: {result.get('other_coast', {}).get('community') or '—'}")
+            for key, label in (("typed_after_call", "Choose call time"), ("typed_after_card_call", "Book a call")):
+                typed = result.get(key)
+                if not typed or not typed.get("asked_node"):
+                    continue
+                summary.append(
+                    f"- typed after «{label}» ({typed['asked_node']}, model "
+                    f"{'on' if typed['llm_enabled'] else 'off'}, day and time read: "
+                    f"{'yes' if typed['slot_wanted'] else 'no'}):"
+                )
+                for entry in typed["answers"]:
+                    said = entry["text"].replace("\n", "\\n")
+                    if entry["kind"] == "slot":
+                        answer = ((entry.get("message") or {}).get("readable") or "(not built)").replace("\n", " ")
+                        summary.append(f"  - {said!r} → slot {entry['slot']!r} → {answer}")
+                    else:
+                        summary.append(f"  - {said!r} → {entry['kind']}: {entry['then']}")
             problems = result["problems"][len(common):]
             summary.append(f"- problems: {len(problems)}" + ("".join(f"\n  - {p}" for p in problems)))
             summary.append(f"- file: {name}")
@@ -264,7 +297,52 @@ class Command(BaseCommand):
             ),
         )
         result["booked_on_sample_form"] = {"form": form, "message": _message_dump(message) if message else None}
+
+        asked = attempt("call", lambda: warmup.node_message(ctx, "call", sample_values))
+        result["typed_after_call"] = self._typed(ctx, flow, phone, asked, None, attempt)
+        if first is not None:
+            asked = attempt(
+                "card_call", lambda: warmup.node_message(ctx, "card_call", warmup._card_values(ctx, first))
+            )
+            result["typed_after_card_call"] = self._typed(ctx, flow, phone, asked, first, attempt)
         result["problems"] = problems
+        return result
+
+    @staticmethod
+    def _typed(ctx, flow, phone, asked, card, attempt):
+        """Sample typed answers right after the call node (as sent: the form or
+        its fallback): what the bot would do with each."""
+        if asked is None:
+            return {"asked_node": None}
+        slot_wanted = warmup.wants_slot(flow, asked.node)
+        result = {
+            "asked_node": asked.node,
+            "llm_enabled": bool(flow.warmup_llm_enabled),
+            "slot_wanted": slot_wanted,
+            "answers": [],
+        }
+        zone = getattr(warmup.localtime.display_timezone(phone), "key", "") or warmup.localtime.DEFAULT_TZ
+        for text in SAMPLE_TYPED:
+            kind, value = warmup.read_typed(text, asked.buttons, slot_wanted)
+            entry = {"text": text, "kind": kind}
+            if kind == warmup.TYPED_SLOT:
+                values = {"slot": value, "summary": f"{value} ({zone})"}
+                if card is not None:
+                    values.update(warmup._card_values(ctx, card))
+                message = attempt(f"booked_slot for {text!r}", lambda: warmup.node_message(ctx, "booked_slot", values))
+                entry.update(slot=value, slot_length=len(value), then="booked_slot; the bot is out; deal: booked stage")
+                entry["message"] = _message_dump(message) if message else None
+            elif kind == warmup.TYPED_BUTTON:
+                entry.update(button=value, then=f"the tap {value}")
+            elif kind == warmup.TYPED_STOP:
+                entry["then"] = "stop_done; the number goes to the stop list"
+            elif flow.warmup_llm_enabled:
+                entry["then"] = "the model"
+            elif warmup.BOT_QUESTION.search(text):
+                entry["then"] = "bot"
+            else:
+                entry["then"] = "holding (once) + the question to a person"
+            result["answers"].append(entry)
         return result
 
     @staticmethod

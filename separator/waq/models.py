@@ -538,6 +538,10 @@ class WaqDialogue(models.Model):
     # Reply buttons of the latest bot messages ({"id", "title"}): a typed text
     # equal to a title counts as that tap; an @slot title is read from here.
     last_buttons = models.JSONField(default=list, blank=True)
+    # The script node of the bot's latest message ('' for a carousel, an
+    # attachment or a model answer): a typed day and time right after a node
+    # asking for one (the call fallback) is a call request.
+    last_node = models.CharField(max_length=64, blank=True, default="")
 
     class Meta:
         indexes = [models.Index(fields=["phone", "state"], name="waq_dialogue_phone_state")]

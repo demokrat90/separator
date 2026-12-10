@@ -101,3 +101,21 @@ def test_load_refuses_an_invalid_script(tmp_path):
     with pytest.raises(CommandError, match="invalid"):
         call_command("waq_warmup_load", "--campaign", "24553754792", "--script", str(bad), "--apply")
     assert WaqFlow.objects.get().warmup_script == {}
+
+
+def test_dryrun_shows_a_typed_time_after_choose_call_time(tmp_path):
+    dryrun(tmp_path, "--today", "2026-12-09")
+    result = json.loads((tmp_path / "1365.json").read_text(encoding="utf-8"))
+    for key, asked in (("typed_after_call", "call_fallback"), ("typed_after_card_call", "card_call_fallback")):
+        typed = result[key]
+        assert typed["asked_node"] == asked and typed["slot_wanted"] and not typed["llm_enabled"]
+        kinds = {entry["text"]: entry["kind"] for entry in typed["answers"]}
+        assert kinds["Thursday 3pm"] == "slot" and kinds["Tomorrow morning"] == "button"
+        assert kinds["What is the payment plan?"] == "text" and kinds["STOP"] == "stop"
+        first = typed["answers"][0]
+        assert "Thursday 3pm" in first["message"]["readable"] and "{" not in first["message"]["readable"]
+        assert all(len(e.get("slot", "")) <= 80 for e in typed["answers"])
+    assert result["problems"] == []
+    assert "typed after «Choose call time» (call_fallback, model off, day and time read: yes)" in (
+        tmp_path / "summary.md"
+    ).read_text(encoding="utf-8")

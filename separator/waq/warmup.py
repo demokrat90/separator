@@ -10,7 +10,8 @@ With it the bot keeps talking inside the WhatsApp 24 h window:
              plan" (plan image / document) and "Book a call" (form);
   form       a WhatsApp Flow answer (nfm_reply) books a call: the bot is out;
   free text  an answer by the model from the flow's facts (agent.py), or
-             `holding` + a person is notified;
+             `holding` + a person is notified; with the model off, a day and
+             time typed right after the call fallback books the call;
   nudge      one node to the silent ones before the window closes (run_schedule);
   operator   a person wrote in the open line: the bot is out (hooks).
 
@@ -59,6 +60,39 @@ STOP_MESSAGES = ("stop", "unsubscribe")
 # The honest "yes, automated" node without the model: a question about a bot.
 BOT_QUESTION = re.compile(r"\b(bot|robot|ai|artificial|human|real person)\b|бот", re.IGNORECASE)
 
+# A day and time typed right after the call fallback ("reply here with a day
+# and time"), model off. Only a text that names a day or a time is taken as
+# the call request: {slot} is quoted back to the customer in booked_slot, and
+# a question there ("What is the payment plan?") goes to free_text (holding +
+# a person). Days, parts of the day and clock times count always ...
+_WEEKDAYS = (
+    r"mon|monday|tue|tues|tuesday|wed|weds|wednesday|thu|thur|thurs|thursday|fri|friday|sat|saturday|sunday"
+)
+TIME_SURE = re.compile(
+    r"\b(?:today|tonight|tomorrow|tmrw|tmr|morning|afternoon|evening|noon|midday|lunch\s*time|after\s+lunch"
+    r"|right\s+now|" + _WEEKDAYS + r")\b"
+    r"|\b\d{1,2}\s*:\s*\d{2}\b"  # 10:30
+    r"|\b\d{1,2}\.(?:00|15|30|45)\b"  # 15.00 (not a price like 1.25)
+    r"|\b\d{1,2}\s*(?:am|pm|a\.m\.|p\.m\.|h|hrs|o'?clock)(?![a-z])"  # 3pm, 10 am, 15h
+    r"|\b(?:at|after|before|around|from|between|till|until|by)\s+\d{1,2}\b(?!\s*(?:bed|br|bhk|%|k\b|m\b))"
+    r"|сегодня|завтра|послезавтра|\bутр|\bдн[её]м\b|вечер|понедельник|вторник|\bсред[ау]\b|четверг|пятниц|суббот"
+    r"|воскресень|\bв\s+\d{1,2}\b|\bпосле\s+\d{1,2}\b|\d{1,2}\s*час",
+    re.IGNORECASE,
+)
+# ... dates, weeks and "any time" only in a text that is not a question
+# ("Can I resell it at any time?", "Is it ready by March?").
+TIME_MAYBE = re.compile(
+    r"\b(?:january|february|march|april|june|july|august|september|october|november|december"
+    r"|jan|feb|apr|jun|jul|aug|sep|sept|oct|nov|dec|week|weekend|weekdays?|any\s*time|whenever|asap)\b"
+    r"|\b\d{1,2}(?:st|nd|rd|th)\b|\b\d{1,2}/\d{1,2}\b|\bin\s+(?:an?|\d{1,2})\s+(?:hours?|days?)\b"
+    r"|января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря|недел|выходн",
+    re.IGNORECASE,
+)
+# {slot} sits inside *bold* in booked_slot: one line, no WhatsApp markup, short.
+SLOT_MAX = 80
+SLOT_SAID_MAX = 500  # the customer's own words in the booking and the comment
+_SLOT_MARKUP = re.compile(r"[*_~`]")
+
 # Deal comments and notifications (for people, in Russian).
 COMMENT_FALLBACK = "AI: карусель не собрана"
 COMMENT_MEDIA = "AI: медиа в диалоге · посмотреть вручную"
@@ -73,6 +107,7 @@ NOTICE_MISCONFIGURED = "AI: прогрев — сообщение не отпр�
 NOTICE_NO_OTHER_COAST = "AI: прогрев — нет домов второго курорта"
 BOOKED_NOT_UPDATED = "запись есть, стадия не изменена"
 FORM_TEXT = "форма отправлена"
+SAID_LABEL = "клиент написал"
 
 # _dialogue_send() outcomes.
 SENT = "sent"
@@ -88,6 +123,7 @@ class Message:
     msg_type: str
     buttons: list = field(default_factory=list)  # [{"id", "title", "node"}]
     cards: list = field(default_factory=list)  # homes.Card of a carousel / single
+    node: str = ""  # the script node sent ('' for a carousel, attachment, model answer)
 
 
 @dataclass
@@ -250,7 +286,7 @@ def node_message(ctx, node_id, values=None, tidy=False):
             "type": "interactive",
             "interactive": _interactive_buttons(text, buttons),
         }
-        return Message(payload, _readable(text, buttons), "interactive", buttons)
+        return Message(payload, _readable(text, buttons), "interactive", buttons, node=node_id)
     payload = {
         "messaging_product": "whatsapp",
         "recipient_type": "individual",
@@ -258,7 +294,7 @@ def node_message(ctx, node_id, values=None, tidy=False):
         "type": "text",
         "text": {"body": text},
     }
-    return Message(payload, text, "text")
+    return Message(payload, text, "text", node=node_id)
 
 
 def _flow_message(ctx, node_id, node, values):
@@ -287,7 +323,7 @@ def _flow_message(ctx, node_id, node, values):
         "type": "interactive",
         "interactive": {"type": "flow", "body": {"text": text}, "action": {"name": "flow", "parameters": parameters}},
     }
-    return Message(payload, f"{text}\nФорма: [{node['flow_cta']}]", "interactive")
+    return Message(payload, f"{text}\nФорма: [{node['flow_cta']}]", "interactive", node=node_id)
 
 
 FLOW_DATA_DAYS_AHEAD = 14
@@ -487,7 +523,8 @@ def dialogue_send(dialogue_id, build, *, states=WaqDialogue.ANSWERING_STATES, ig
             message_failed = False
             wamid = wamid_of(response)
             dialogue.last_out_at = timezone.now()
-            update = ["last_out_at"]
+            dialogue.last_node = (message.node or "")[:64]
+            update = ["last_out_at", "last_node"]
             if message.buttons:
                 _remember_buttons(dialogue, message.buttons)
                 update.append("last_buttons")
@@ -797,16 +834,76 @@ def process(dialogue_id, message, journaled=False):
     return _dispatch(dialogue, lead, message)
 
 
-def _match_button(dialogue, text):
+def match_button(last_buttons, text):
     lowered = (text or "").strip().lower()
     if not lowered:
         return None
-    for button in dialogue.last_buttons or []:
+    for button in last_buttons or []:
         if str(button.get("title") or "").strip().lower() == lowered and str(button.get("id", "")).startswith(
             scenario.GO_PREFIX
         ):
             return button["id"]
     return None
+
+
+def looks_like_time(text):
+    """The text names a day or a time (TIME_SURE), or a date while not being
+    a question (TIME_MAYBE)."""
+    text = text or ""
+    if TIME_SURE.search(text):
+        return True
+    return "?" not in text and bool(TIME_MAYBE.search(text))
+
+
+def clean_slot(text):
+    """The typed day and time as {slot}: WhatsApp markup (* _ ~ `) removed,
+    one line, no list or quote mark in front, no trailing punctuation (but
+    "p.m."), at most SLOT_MAX chars cut at a word with "…"."""
+    line = _SLOT_MARKUP.sub("", text or "")
+    line = re.sub(r"\s+", " ", line).strip()
+    line = re.sub(r"^[\s\-–—•>]+", "", line)
+    line = re.sub(r"[\s,;:!?]+$", "", line)
+    if not re.search(r"\b[ap]\.m\.$", line, re.IGNORECASE):
+        line = re.sub(r"[\s.,;:!?]+$", "", line)
+    if len(line) > SLOT_MAX:
+        cut = line[: SLOT_MAX - 1]
+        if " " in cut:
+            cut = cut[: cut.rfind(" ")]
+        line = cut.rstrip(" ,;:-–—(") + "…"
+    return line
+
+
+def wants_slot(flow, last_node):
+    """A typed text now may be the day and time: the bot's latest message was
+    a node asking for one and the model is off (with the model on, it reads
+    the time itself: agent.ACTION_BOOK)."""
+    if flow is None or flow.warmup_llm_enabled or not last_node:
+        return False
+    script = flow.warmup_script if isinstance(flow.warmup_script, dict) else {}
+    return last_node in scenario.slot_ask_nodes(script)
+
+
+TYPED_STOP = "stop"
+TYPED_BUTTON = "button"
+TYPED_SLOT = "slot"
+TYPED_TEXT = "text"
+
+
+def read_typed(text, last_buttons, slot_wanted):
+    """A typed message, in this order: a stop word; a button title (the tap);
+    if slot_wanted, a day and time that is not a question about a bot. Returns
+    (TYPED_STOP, ''), (TYPED_BUTTON, button id), (TYPED_SLOT, {slot}) or
+    (TYPED_TEXT, '') = free_text (the bot node, holding or the model)."""
+    if re.sub(r"\s+", "", text or "").lower() in STOP_MESSAGES:
+        return TYPED_STOP, ""
+    matched = match_button(last_buttons, text)
+    if matched:
+        return TYPED_BUTTON, matched
+    if slot_wanted and not BOT_QUESTION.search(text or "") and looks_like_time(text):
+        slot = clean_slot(text)
+        if slot:
+            return TYPED_SLOT, slot
+    return TYPED_TEXT, ""
 
 
 def _dispatch(dialogue, lead, message):
@@ -836,11 +933,17 @@ def _dispatch(dialogue, lead, message):
         return "media"
     if mtype in NOT_AN_ANSWER_TYPES or not text:
         return "ignored"
-    if re.sub(r"\s+", "", text).lower() in STOP_MESSAGES:
+    slot_wanted = wants_slot(lead.flow if lead.flow_id else None, dialogue.last_node)
+    kind, value = read_typed(text, dialogue.last_buttons, slot_wanted)
+    if kind == TYPED_STOP:
         return action(dialogue.id, scenario.ACTION_STOP)
-    matched = _match_button(dialogue, text)
-    if matched:
-        return go(dialogue.id, matched, fallback_title=text)
+    if kind == TYPED_BUTTON:
+        return go(dialogue.id, value, fallback_title=text)
+    if kind == TYPED_SLOT:
+        _event(lead, WaqEvent.KIND_WARMUP, step="slot typed", node=dialogue.last_node)
+        return booking_slot(dialogue.id, value, said=text)
+    if slot_wanted:
+        _event(lead, WaqEvent.KIND_WARMUP, step="typed after the call node: not a day or time")
     return free_text(dialogue.id, text)
 
 
@@ -1082,14 +1185,25 @@ def booking_form(dialogue_id, form):
     return _book(dialogue_id, {"form": form}, "booked", {**values, "summary": summary}, summary, token_ok)
 
 
-def booking_slot(dialogue_id, slot):
+def booking_slot(dialogue_id, slot, said=""):
+    """A call request by a slot: a tapped @slot title, the model's time, or
+    the customer's typed day and time (`said`: their words, kept for people
+    when {slot} had to be cleaned or cut)."""
     slot = (slot or "").strip()
     if not slot:
         return send_node(dialogue_id, "call").status
     dialogue = WaqDialogue.objects.get(pk=dialogue_id)
     zone = getattr(localtime.display_timezone(dialogue.phone), "key", "") or localtime.DEFAULT_TZ
     summary = f"{slot} ({zone})"
-    return _book(dialogue_id, {"slot": slot}, "booked_slot", {"slot": slot, "summary": summary}, summary, True)
+    booking = {"slot": slot}
+    people = summary
+    said = (said or "").strip()
+    if said:
+        booking["text"] = said[:SLOT_SAID_MAX]
+        one_line = re.sub(r"\s+", " ", said)
+        if one_line != slot:
+            people = f"{summary} · {SAID_LABEL}: «{one_line[:SLOT_SAID_MAX]}»"
+    return _book(dialogue_id, booking, "booked_slot", {"slot": slot, "summary": summary}, people, True)
 
 
 def _book(dialogue_id, booking, node_id, values, summary, token_ok):
