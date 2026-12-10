@@ -256,19 +256,6 @@
    "text": "TEST NUDGE",
    "buttons": [
     {
-     "title": "1-min Oman guide",
-     "go": "guide"
-    },
-    {
-     "title": "No more messages",
-     "go": "@stop"
-    }
-   ]
-  },
-  "guide": {
-   "text": "TEST GUIDE",
-   "buttons": [
-    {
      "title": "Choose call time",
      "go": "@call"
     },

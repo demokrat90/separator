@@ -569,8 +569,8 @@ def price_line(card):
 # ------------------------------------------------------- prices in the nodes
 
 # {usd_<id>} {omr_<id>} {keys_<id>} of a record, {usd_min_<community>}
-# {omr_min_<community>} of a resort: prices written into a node text (3.4
-# coasts, 4.1 guide) come from the stock at send time, as on the cards.
+# {omr_min_<community>} of a resort: prices written into a node text (e.g.
+# 3.4 coasts) come from the stock at send time, as on the cards.
 STOCK_PLACEHOLDER = scenario.STOCK_PLACEHOLDER_RE
 
 

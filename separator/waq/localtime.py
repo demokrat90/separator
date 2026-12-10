@@ -3,6 +3,8 @@
 import functools
 import logging
 import zoneinfo
+from datetime import datetime, timedelta
+from datetime import timezone as dt_timezone
 from zoneinfo import ZoneInfo
 
 from django.utils import timezone
@@ -137,3 +139,74 @@ def client_timezone_with_source(phone, payload=None):
 def client_timezone(phone, payload=None):
     """The customer's zone for the warmup dialogue: ZoneInfo (see above)."""
     return client_timezone_with_source(phone, payload)[0]
+
+
+# ------------------------------------------------------------- daytime nudge
+# The customer's daytime: local hour day_from <= h < day_to (0 <= from < to <=
+# 24), as the closed interval of instants [from:00, to:00] of each local date:
+# the very end of the day (to:00) counts as daytime, so the latest daytime
+# moment exists. Wall clock times are turned into instants through ZoneInfo
+# (fold 0): a to:00 that a clock change skips is the instant of the change
+# itself, so a day never ends later than its last local minute.
+
+
+def wall_instant(day, hour, zone):
+    """The UTC instant of `hour`:00 local (0..24; 24 = midnight of the next
+    day) on the local date `day` in `zone`."""
+    if hour >= 24:
+        day, hour = day + timedelta(days=1), hour - 24
+    return datetime(day.year, day.month, day.day, hour, tzinfo=zone).astimezone(dt_timezone.utc)
+
+
+def is_daytime(moment, zone, day_from, day_to):
+    """True if the aware `moment` is daytime in `zone`: from:00 <= local <= to:00."""
+    local_day = moment.astimezone(zone).date()
+    for day in (local_day - timedelta(days=1), local_day):
+        if wall_instant(day, day_from, zone) <= moment <= wall_instant(day, day_to, zone):
+            return True
+    return False
+
+
+def _day_segment_start(moment, zone, day_from, day_to):
+    """(start, day) of the daytime stretch [from:00, to:00] that holds the aware
+    `moment`: the instant of its from:00 and the local date `day` it belongs to;
+    None if `moment` is night. When two stretches touch, the later one."""
+    local_day = moment.astimezone(zone).date()
+    for day in (local_day, local_day - timedelta(days=1)):
+        start = wall_instant(day, day_from, zone)
+        if start <= moment <= wall_instant(day, day_to, zone):
+            return start, day
+    return None
+
+
+def nudge_target(last_inbound_at, zone, after_min, before_min, day_from, day_to, min_stretch=timedelta(0)):
+    """The latest daytime moment of [last_inbound_at + after_min,
+    last_inbound_at + before_min] (aware UTC datetime), or None if the whole
+    window is night (WaqFlow.clean makes the window at least as long as a
+    night; a clock change can still make one night longer).
+
+    latest itself if it is daytime, else the end of the day (to:00 local)
+    that comes last before it - if that is not earlier than earliest.
+    min_stretch: if latest is daytime but less than min_stretch after the
+    start of its day (the schedule could miss such a short stretch), the end
+    of the previous day is taken instead, if it is not earlier than earliest."""
+    earliest = last_inbound_at + timedelta(minutes=after_min)
+    latest = (last_inbound_at + timedelta(minutes=before_min)).astimezone(dt_timezone.utc)
+    if is_daytime(latest, zone, day_from, day_to):
+        segment = _day_segment_start(latest, zone, day_from, day_to)
+        if segment is not None and latest - segment[0] < min_stretch:
+            start, day = segment
+            previous_end = wall_instant(day - timedelta(days=1), day_to, zone)
+            if previous_end < start and previous_end >= earliest:
+                return previous_end
+        return latest
+    local_day = latest.astimezone(zone).date()
+    end = None
+    for day in (local_day, local_day - timedelta(days=1)):
+        candidate = wall_instant(day, day_to, zone)
+        if candidate <= latest:
+            end = candidate
+            break
+    if end is None or end < earliest:
+        return None
+    return end

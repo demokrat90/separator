@@ -975,17 +975,60 @@ def test_agent_has_no_updates_action_and_refuses_it(settings, monkeypatch):
 # ---------------------------------------------------------------------- nudge
 
 
-def test_nudge_once_inside_its_window_and_only_to_the_silent(w):
-    now = timezone.now()
-    due = dialogue_for(w.flow, last_inbound_at=now - timedelta(minutes=1300))
-    early = dialogue_for(w.flow, phone="+15550100003", last_inbound_at=now - timedelta(minutes=1200))
-    late = dialogue_for(w.flow, phone="+15550100004", last_inbound_at=now - timedelta(minutes=1360))
-    wrote = dialogue_for(w.flow, phone="+15550100005", last_inbound_at=now - timedelta(minutes=1300), inbound_count=1)
-    tasks.run_schedule()
+class FakeClock:
+    """warmup's `timezone` with a fixed now() (everything else is Django's):
+    the nudge depends on the customer's local hour, so its tests run at a
+    chosen moment, not at the moment the suite happens to run."""
+
+    def __init__(self, moment):
+        self.moment = moment
+
+    def now(self):
+        return self.moment
+
+    def __getattr__(self, name):
+        return getattr(timezone, name)
+
+
+@pytest.fixture()
+def clock(monkeypatch):
+    fake = FakeClock(timezone.now())
+    monkeypatch.setattr(warmup, "timezone", fake)
+    return fake
+
+
+LONDON = "Europe/London"
+
+
+def london(*args):
+    """An aware datetime, local London time (2026-01-14 = winter, GMT)."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    return datetime(*args, tzinfo=ZoneInfo(LONDON))
+
+
+def in_london(**fields):
+    return {"payload": {**SALALAH_VILLA, "client_timezone": LONDON}, **fields}
+
+
+def test_nudge_once_at_its_daytime_moment_and_only_to_the_silent(w, clock):
+    """Defaults 240 / 1380 min, day 10-20 local. At 19:50 London: silent since
+    09:00 -> due (moment 20:00); since 12:00 -> not yet (11:00 tomorrow);
+    since 20:00 yesterday -> missed (moment 19:00 today, never later); since
+    09:00 but answered -> never."""
+    clock.moment = london(2026, 1, 14, 19, 50)
+    due = dialogue_for(w.flow, **in_london(last_inbound_at=london(2026, 1, 14, 9, 0)))
+    early = dialogue_for(w.flow, phone="+15550100003", **in_london(last_inbound_at=london(2026, 1, 14, 12, 0)))
+    late = dialogue_for(w.flow, phone="+15550100004", **in_london(last_inbound_at=london(2026, 1, 13, 20, 0)))
+    wrote = dialogue_for(
+        w.flow, phone="+15550100005", **in_london(last_inbound_at=london(2026, 1, 14, 9, 0), inbound_count=1)
+    )
+    assert warmup.run_schedule() == {"nudged": 1, "closed": 0}
     assert [p["to"] for p in payloads(w.bot)] == [CUSTOMER.lstrip("+")]
     assert body_of(last(w.bot)) == node_text(w.flow, "nudge")
-    assert button_ids(last(w.bot)) == ["waq:go:guide", "waq:go:@stop"]
-    tasks.run_schedule()
+    assert button_ids(last(w.bot)) == ["waq:go:@call", "waq:go:@stop"]
+    assert warmup.run_schedule()["nudged"] == 0
     assert len(payloads(w.bot)) == 1
     for dialogue in (early, late, wrote):
         dialogue.refresh_from_db()
@@ -994,28 +1037,31 @@ def test_nudge_once_inside_its_window_and_only_to_the_silent(w):
     assert due.nudge_sent_at is not None
 
 
-def test_nudge_with_two_buttons_is_valid_and_its_taps_work(w):
-    """nudge = a node button and @stop (no subscription); guide = @call and @stop."""
+def test_nudge_with_two_buttons_is_valid_and_its_taps_work(w, clock):
+    """nudge = @call and @stop (no subscription, no guide node)."""
     assert scenario.validate(w.flow.warmup_script) == []
     nodes = scenario.nodes(w.flow.warmup_script)
-    assert [b["go"] for b in nodes["nudge"]["buttons"]] == ["guide", scenario.ACTION_STOP]
-    assert [b["go"] for b in nodes["guide"]["buttons"]] == [scenario.ACTION_CALL, scenario.ACTION_STOP]
-    dialogue = dialogue_for(w.flow, last_inbound_at=timezone.now() - timedelta(minutes=1300))
-    tasks.run_schedule()
+    assert "guide" not in nodes
+    assert [b["go"] for b in nodes["nudge"]["buttons"]] == [scenario.ACTION_CALL, scenario.ACTION_STOP]
+    clock.moment = london(2026, 1, 14, 19, 50)
+    dialogue = dialogue_for(w.flow, **in_london(last_inbound_at=london(2026, 1, 14, 9, 0)))
+    assert warmup.run_schedule()["nudged"] == 1
     assert body_of(last(w.bot)) == node_text(w.flow, "nudge")
-    assert button_ids(last(w.bot)) == ["waq:go:guide", "waq:go:@stop"]
-    assert warmup.process(dialogue.id, tap("waq:go:guide", message_id="wamid.G")) == warmup.SENT
-    assert body_of(last(w.bot)) == node_text(w.flow, "guide")
     assert button_ids(last(w.bot)) == ["waq:go:@call", "waq:go:@stop"]
+    assert warmup.process(dialogue.id, tap("waq:go:@call", message_id="wamid.G")) == warmup.SENT
+    dialogue.refresh_from_db()
+    assert dialogue.last_node == "call_fallback"  # @call: the call node (no form here: its fallback)
     assert warmup.process(dialogue.id, tap("waq:go:@stop", message_id="wamid.S")) == "stopped (sent)"
     assert state(dialogue) == WaqDialogue.STATE_STOPPED
 
 
-def test_failed_nudge_is_never_repeated(w):
+def test_failed_nudge_is_never_repeated(w, clock):
     w.bot.graph.error = "boom"
-    dialogue_for(w.flow, last_inbound_at=timezone.now() - timedelta(minutes=1300))
-    tasks.run_schedule()
-    tasks.run_schedule()
+    clock.moment = london(2026, 1, 14, 19, 45)
+    dialogue_for(w.flow, **in_london(last_inbound_at=london(2026, 1, 14, 9, 0)))
+    warmup.run_schedule()
+    clock.moment = london(2026, 1, 14, 19, 50)
+    warmup.run_schedule()
     assert len(w.bot.graph.calls) == 1
 
 
@@ -1385,7 +1431,10 @@ def test_question_right_after_yes_reaches_the_dialogue(w, llm):
     warmup.start(dialogue.id)
     assert last(w.bot)["interactive"]["type"] == "carousel"
     assert warmup.bridge(dialogue.id) == warmup.BLOCKED
-    WaqDialogue.objects.filter(pk=dialogue.pk).update(last_inbound_at=timezone.now() - timedelta(minutes=1300))
+    # By time the nudge would be due right now (day 0-24: the moment is latest,
+    # 10 minutes ahead), but the customer wrote: none.
+    WaqFlow.objects.filter(pk=w.flow.pk).update(warmup_nudge_day_from_hour=0, warmup_nudge_day_to_hour=24)
+    WaqDialogue.objects.filter(pk=dialogue.pk).update(last_inbound_at=timezone.now() - timedelta(minutes=1370))
     count = len(payloads(w.bot))
     tasks.run_schedule()
     assert len(payloads(w.bot)) == count
@@ -1457,7 +1506,9 @@ def test_old_code_can_still_insert_a_flow(db):
         )
     flow = WaqFlow.objects.get(campaign_id="90000000077")
     assert flow.warmup_enabled is False and flow.warmup_script == {} and flow.warmup_dialogue_days == 7
-    assert flow.warmup_call_flow_mode == "published" and flow.warmup_nudge_after_min == 1230
+    assert flow.warmup_call_flow_mode == "published" and flow.warmup_nudge_after_min == 240
+    assert flow.warmup_nudge_before_min == 1380
+    assert (flow.warmup_nudge_day_from_hour, flow.warmup_nudge_day_to_hour) == (10, 20)
 
 
 # ------------------------------------------------------------ review round 2
@@ -1992,11 +2043,11 @@ def test_a_price_of_a_sold_out_home_is_never_sent(w):
 
 def test_stock_placeholders_are_valid_in_nodes_only(w):
     script = copy.deepcopy(w.flow.warmup_script)
-    script["nodes"]["guide"]["text"] = "From ${usd_min_jebel_sifah} / {omr_salalah_10} / {keys_salalah_09}"
+    script["nodes"]["notready"]["text"] = "From ${usd_min_jebel_sifah} / {omr_salalah_10} / {keys_salalah_09}"
     assert scenario.validate(script) == []
-    script["nodes"]["guide"]["text"] = "{price_of_salalah}"
+    script["nodes"]["notready"]["text"] = "{price_of_salalah}"
     assert any("unknown placeholder" in e for e in scenario.validate(script))
-    script["nodes"]["guide"]["text"] = "ok"
+    script["nodes"]["notready"]["text"] = "ok"
     script["carousel"]["caption"] = "from ${usd_min_jebel_sifah}"
     assert any("carousel.caption" in e for e in scenario.validate(script))
 
@@ -2090,8 +2141,10 @@ def test_real_script_titles_typed_as_text_are_taps():
     real_nodes = scenario.nodes(script)
     assert "updates_done" not in real_nodes
     assert [b["go"] for b in real_nodes["notready"]["buttons"]] == ["@call", "@stop"]
-    assert [b["go"] for b in real_nodes["nudge"]["buttons"]] == ["guide", "@stop"]
-    assert [b["go"] for b in real_nodes["guide"]["buttons"]] == ["@call", "@stop"]
+    assert [b["go"] for b in real_nodes["nudge"]["buttons"]] == ["@call", "@stop"]
+    assert [b["title"] for b in real_nodes["nudge"]["buttons"]] == ["Choose call time", "No more messages"]
+    assert "guide" not in real_nodes
+    assert not any(b.get("go") == "guide" for node in real_nodes.values() for b in node.get("buttons") or [])
     checked = 0
     for node_id, node in scenario.nodes(script).items():
         buttons = warmup._reply_buttons(node_id, node, None, script)

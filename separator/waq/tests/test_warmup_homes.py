@@ -474,7 +474,7 @@ def test_updates_action_is_refused_like_any_unknown_action(script):
     assert "updates_done" not in scenario.REQUIRED_NODES
     assert "@updates" not in scenario.ACTIONS
     assert scenario.validate(script) == []
-    for node_id in ("notready", "nudge", "guide"):
+    for node_id in ("notready", "nudge"):
         old = copy.deepcopy(script)
         old["nodes"][node_id]["buttons"].insert(0, {"title": "Some updates", "go": "@updates"})
         unknown = copy.deepcopy(script)
@@ -568,8 +568,10 @@ def test_admin_form_refuses_an_invalid_script(script, stock):
         "warmup_homes": json.dumps(stock),
         "warmup_prices_max_age_days": 14,
         "warmup_call_flow_mode": "published",
-        "warmup_nudge_after_min": 1230,
-        "warmup_nudge_before_min": 1350,
+        "warmup_nudge_after_min": 240,
+        "warmup_nudge_before_min": 1380,
+        "warmup_nudge_day_from_hour": 10,
+        "warmup_nudge_day_to_hour": 20,
         "warmup_dialogue_days": 7,
     }
     form = form_class(data=data)

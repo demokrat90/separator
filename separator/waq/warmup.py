@@ -12,7 +12,8 @@ With it the bot keeps talking inside the WhatsApp 24 h window:
   free text  an answer by the model from the flow's facts (agent.py), or
              `holding` + a person is notified; with the model off, a day and
              time typed right after the call fallback books the call;
-  nudge      one node to the silent ones before the window closes (run_schedule);
+  nudge      one node to the silent ones before the window closes, in the
+             customer's daytime (run_schedule, nudge_moment);
   operator   a person wrote in the open line: the bot is out (hooks).
 
 Rules shared with the rest of waq:
@@ -48,6 +49,13 @@ WINDOW = timedelta(hours=24)
 # 200 with an id and rejects it later (131047), the customer gets nothing.
 WINDOW_MARGIN = timedelta(minutes=5)
 NUDGE_MAX_PER_RUN = 20
+# The nudge goes in the first schedule run (every 5 minutes) within this lead
+# of its moment (nudge_moment), never after it.
+NUDGE_LEAD = timedelta(minutes=20)
+NUDGE_WAIT = "wait"
+NUDGE_DUE = "due"
+NUDGE_MISSED = "missed"
+NUDGE_MISSED_STEP = "nudge_missed"
 LAST_BUTTONS_MAX = 12
 HISTORY_MESSAGES = 12
 
@@ -1529,11 +1537,77 @@ def nudge(dialogue_id):
             return "nudge already sent"
         if dialogue.inbound_count or dialogue.state != WaqDialogue.STATE_ACTIVE:
             return "customer answered"
-        dialogue.nudge_sent_at = timezone.now()
+        # Again right before the request, at this very moment: run_schedule
+        # decided with the run's start time (reminders and earlier nudges
+        # may have taken a while) - never after the moment, never at night.
+        now = timezone.now()
+        flow = dialogue.flow
+        if flow is None:
+            return "no flow"
+        zone = localtime.client_timezone(dialogue.phone, _lead_payload(dialogue))
+        status, _target = nudge_status(now, dialogue.last_inbound_at, zone, flow)
+        if status != NUDGE_DUE:
+            return f"nudge {status}"
+        dialogue.nudge_sent_at = now
         dialogue.save(update_fields=["nudge_sent_at"])
         return ""
 
     return send_node(dialogue_id, "nudge", claim=claim).status
+
+
+def nudge_moment(last_inbound_at, zone, flow):
+    """The nudge's moment for a customer silent since last_inbound_at
+    (localtime.nudge_target with the flow's settings), or None."""
+    return localtime.nudge_target(
+        last_inbound_at,
+        zone,
+        flow.warmup_nudge_after_min,
+        flow.warmup_nudge_before_min,
+        flow.warmup_nudge_day_from_hour,
+        flow.warmup_nudge_day_to_hour,
+        min_stretch=NUDGE_LEAD,
+    )
+
+
+def nudge_status(now, last_inbound_at, zone, flow):
+    """(NUDGE_WAIT | NUDGE_DUE | NUDGE_MISSED, target). Due: target - NUDGE_LEAD
+    <= now <= target, now not before earliest and daytime for the customer.
+    After the target (or with no daytime moment at all) it is missed: never
+    sent later, so never at night and never after latest."""
+    target = nudge_moment(last_inbound_at, zone, flow)
+    if target is None or now > target:
+        return NUDGE_MISSED, target
+    if now < target - NUDGE_LEAD:
+        return NUDGE_WAIT, target
+    earliest = last_inbound_at + timedelta(minutes=flow.warmup_nudge_after_min)
+    if now < earliest or not localtime.is_daytime(
+        now, zone, flow.warmup_nudge_day_from_hour, flow.warmup_nudge_day_to_hour
+    ):
+        return NUDGE_WAIT, target
+    return NUDGE_DUE, target
+
+
+def _nudge_missed(dialogue, zone, target, now):
+    """One warmup event per dialogue: the nudge will not go (no new column:
+    the event itself is the mark)."""
+    lead = dialogue.lead
+    try:
+        if WaqEvent.objects.filter(lead=lead, kind=WaqEvent.KIND_WARMUP, data__step=NUDGE_MISSED_STEP).exists():
+            return
+    except Exception as exc:  # the journal never stops the other nudges
+        logger.error("waq: nudge_missed check failed: %s", alerts.error_brief(exc))
+        return
+    reason = "no daytime moment in the window" if target is None else "schedule did not run before the moment"
+    _event(
+        lead,
+        WaqEvent.KIND_WARMUP,
+        step=NUDGE_MISSED_STEP,
+        reason=reason,
+        zone=getattr(zone, "key", str(zone)),
+        target=target.isoformat() if target else None,
+        target_local=target.astimezone(zone).strftime("%Y-%m-%d %H:%M") if target else None,
+        checked_at=now.isoformat(),
+    )
 
 
 def run_schedule(now=None):
@@ -1551,17 +1625,20 @@ def run_schedule(now=None):
                 flow__warmup_enabled=True,
                 flow__enabled=True,
             )
-            .select_related("flow")
+            .select_related("flow", "lead")
             .order_by("last_inbound_at")
         )
         for dialogue in candidates:
             if result["nudged"] >= NUDGE_MAX_PER_RUN:
                 break
-            flow = dialogue.flow
-            age = now - dialogue.last_inbound_at
-            if not (
-                timedelta(minutes=flow.warmup_nudge_after_min) <= age <= timedelta(minutes=flow.warmup_nudge_before_min)
-            ):
+            # Only a sent nudge counts towards the limit: those not due yet
+            # (or missed) never use it up.
+            zone = localtime.client_timezone(dialogue.phone, _lead_payload(dialogue))
+            status, target = nudge_status(now, dialogue.last_inbound_at, zone, dialogue.flow)
+            if status == NUDGE_MISSED:
+                _nudge_missed(dialogue, zone, target, now)
+                continue
+            if status != NUDGE_DUE:
                 continue
             if nudge(dialogue.id) == SENT:
                 result["nudged"] += 1

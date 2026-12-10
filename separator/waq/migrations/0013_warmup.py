@@ -80,12 +80,22 @@ class Migration(migrations.Migration):
         migrations.AddField(
             model_name='waqflow',
             name='warmup_nudge_after_min',
-            field=models.PositiveIntegerField(db_default=1230, default=1230),
+            field=models.PositiveIntegerField(db_default=240, default=240),
         ),
         migrations.AddField(
             model_name='waqflow',
             name='warmup_nudge_before_min',
-            field=models.PositiveIntegerField(db_default=1350, default=1350),
+            field=models.PositiveIntegerField(db_default=1380, default=1380),
+        ),
+        migrations.AddField(
+            model_name='waqflow',
+            name='warmup_nudge_day_from_hour',
+            field=models.PositiveSmallIntegerField(db_default=10, default=10),
+        ),
+        migrations.AddField(
+            model_name='waqflow',
+            name='warmup_nudge_day_to_hour',
+            field=models.PositiveSmallIntegerField(db_default=20, default=20),
         ),
         migrations.AddField(
             model_name='waqflow',

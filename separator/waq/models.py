@@ -188,8 +188,13 @@ class WaqFlow(models.Model):
     warmup_operator_ignore_ids = models.CharField(
         max_length=255, blank=True, default="", db_default="", help_text="id пользователей Битрикса через запятую (роботы)"
     )
-    warmup_nudge_after_min = models.PositiveIntegerField(default=1230, db_default=1230)
-    warmup_nudge_before_min = models.PositiveIntegerField(default=1350, db_default=1350)
+    # The nudge to a silent customer (warmup.run_schedule): the latest moment
+    # between last_inbound_at + after and + before that is daytime for the
+    # customer (local hour day_from <= h < day_to, localtime.nudge_target).
+    warmup_nudge_after_min = models.PositiveIntegerField(default=240, db_default=240)
+    warmup_nudge_before_min = models.PositiveIntegerField(default=1380, db_default=1380)
+    warmup_nudge_day_from_hour = models.PositiveSmallIntegerField(default=10, db_default=10)
+    warmup_nudge_day_to_hour = models.PositiveSmallIntegerField(default=20, db_default=20)
     warmup_dialogue_days = models.PositiveIntegerField(default=7, db_default=7)
 
     class Meta:
@@ -221,6 +226,22 @@ class WaqFlow(models.Model):
             errors["warmup_nudge_before_min"] = ["must be later than warmup_nudge_after_min"]
         if self.warmup_nudge_before_min >= 24 * 60:
             errors["warmup_nudge_before_min"] = ["must be inside the 24 h window"]
+        day_from, day_to = self.warmup_nudge_day_from_hour, self.warmup_nudge_day_to_hour
+        if day_to is None or day_to > 24:
+            errors["warmup_nudge_day_to_hour"] = ["must be 24 or less"]
+        elif day_from is None or day_from < 0 or day_from >= day_to:
+            errors["warmup_nudge_day_from_hour"] = ["must be 0 or more and earlier than warmup_nudge_day_to_hour"]
+        elif isinstance(self.warmup_nudge_after_min, int) and isinstance(self.warmup_nudge_before_min, int):
+            # +60 min: a clock change can make one night an hour longer.
+            night_min = (24 - (day_to - day_from)) * 60
+            need_min = night_min + 60
+            window_min = self.warmup_nudge_before_min - self.warmup_nudge_after_min
+            if window_min < need_min:
+                errors.setdefault("warmup_nudge_before_min", []).append(
+                    f"the nudge window (before - after = {window_min} min) must be at least the customer's night "
+                    f"plus 60 min for a clock change ({night_min} + 60 = {need_min} min; night = outside "
+                    f"{day_from}:00-{day_to}:00): it could fall entirely at night"
+                )
         if errors:
             raise ValidationError(errors)
 

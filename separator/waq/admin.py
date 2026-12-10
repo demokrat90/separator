@@ -133,6 +133,8 @@ class WaqFlowAdmin(admin.ModelAdmin):
                     "warmup_operator_ignore_ids",
                     "warmup_nudge_after_min",
                     "warmup_nudge_before_min",
+                    "warmup_nudge_day_from_hour",
+                    "warmup_nudge_day_to_hour",
                     "warmup_dialogue_days",
                 ),
             },
