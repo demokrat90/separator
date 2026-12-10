@@ -1,7 +1,8 @@
 """gate(): every refusal reason, caps, dedup, stop list, Meta errors, concurrency."""
 
 import threading
-from datetime import timedelta
+from datetime import datetime, timedelta
+from datetime import timezone as dt_timezone
 
 import pytest
 from django.db import connection
@@ -403,6 +404,44 @@ def test_reminder_window_is_rechecked_by_the_gate(cfg, graph, hour):
     assert graph.calls == []
     lead.refresh_from_db()
     assert lead.reminder_attempted_at is None  # it can still go out tomorrow morning
+
+
+def _reminder_lead(phone, payload):
+    return make_lead(
+        phone=phone,
+        payload=payload,
+        state=WaqLead.STATE_CONFIRMATION_SENT,
+        confirmation_sent_at=timezone.now() - timedelta(hours=3, minutes=10),
+    )
+
+
+@pytest.fixture()
+def now_15_utc(monkeypatch):
+    # 15:00 UTC: Dubai 19 (inside 9-20), Almaty 20 (outside), Los Angeles 8 (outside).
+    monkeypatch.setattr(timezone, "now", lambda: datetime(2026, 10, 12, 15, 0, tzinfo=dt_timezone.utc))
+
+
+def test_gate_reminder_window_follows_the_browser_zone(cfg, graph, now_15_utc):
+    # A Russian number (Almaty 20, outside by the number) with a Dubai browser (19): goes out.
+    lead = _reminder_lead("+79161234567", {"client_timezone": "Asia/Dubai"})
+    assert gate(lead.id, KIND_REMINDER).status == "sent"
+    assert len(graph.calls) == 1
+
+
+def test_gate_reminder_window_closed_by_the_browser_zone(cfg, graph, now_15_utc):
+    # A Dubai number (19, inside by the number) with a Los Angeles browser (8): held back.
+    lead = _reminder_lead("+971500000000", {"client_timezone": "America/Los_Angeles"})
+    assert gate(lead.id, KIND_REMINDER).status == gate_module.REASON_OUTSIDE_WINDOW
+    assert graph.calls == []
+    lead.refresh_from_db()
+    assert lead.reminder_attempted_at is None
+
+
+@pytest.mark.parametrize("payload", [{}, {"client_timezone": "UTC"}, {"client_timezone": "Not/AZone"}])
+def test_gate_reminder_without_browser_zone_is_as_before(cfg, graph, now_15_utc, payload):
+    lead = _reminder_lead("+79161234567", payload)  # Almaty 20: outside
+    assert gate(lead.id, KIND_REMINDER).status == gate_module.REASON_OUTSIDE_WINDOW
+    assert graph.calls == []
 
 
 # ------------------------------------------------- last look right before the POST

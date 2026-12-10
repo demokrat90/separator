@@ -29,19 +29,24 @@ def lead_timezone(phone):
     return ZoneInfo(DEFAULT_TZ)
 
 
-def local_hour(phone, now=None):
+def local_hour(phone, now=None, payload=None):
+    """The lead's local hour: by the browser zone (client_timezone of the
+    payload) if it is usable, else by the number (lead_timezone)."""
     now = now or timezone.now()
-    return now.astimezone(lead_timezone(phone)).hour
+    zone = browser_timezone(payload.get(CLIENT_TIMEZONE_KEY)) if isinstance(payload, dict) else None
+    return now.astimezone(zone or lead_timezone(phone)).hour
 
 
-def in_window(phone, start, end, now=None):
-    return start <= local_hour(phone, now) < end
+def in_window(phone, start, end, now=None, payload=None):
+    return start <= local_hour(phone, now, payload) < end
 
 
 # For texts shown to the customer ({tz} of the warmup dialogue) the first zone
 # of the number is not good enough: phonenumbers lists a country's zones in
 # alphabetical order, so every UK mobile reads "Europe/Guernsey" and a Russian
-# one "Asia/Almaty". lead_timezone() stays as it is (the reminder window).
+# one "Asia/Almaty". lead_timezone() stays as it is: the reminder window uses
+# the browser's zone (client_timezone) when there is a usable one, and this
+# first-zone-of-the-number rule as before when there is not.
 # Where a number maps to several zones, the main zone of the country is taken
 # if it is among them; old IANA names are shown by their current name.
 MAIN_ZONES = ("Europe/London", "Europe/Moscow", "Australia/Sydney")

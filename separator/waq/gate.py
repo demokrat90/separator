@@ -262,7 +262,7 @@ def _gate(lead_id, kind):
         if kind == KIND_REMINDER and lead.confirmation_sent_at < now - timedelta(minutes=cfg.reminder_before_min):
             return GateResult(REASON_REMINDER_EXPIRED)
         if kind == KIND_REMINDER and not localtime.in_window(
-            lead.phone, cfg.reminder_window_start, cfg.reminder_window_end, now
+            lead.phone, cfg.reminder_window_start, cfg.reminder_window_end, now, payload=lead.payload
         ):
             return GateResult(REASON_OUTSIDE_WINDOW)
 

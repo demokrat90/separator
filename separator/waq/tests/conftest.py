@@ -142,7 +142,7 @@ def hour(monkeypatch):
 
     state = {"hours": [10]}
 
-    def fake_local_hour(phone, now=None):
+    def fake_local_hour(phone, now=None, payload=None):
         hours = state["hours"]
         return hours.pop(0) if len(hours) > 1 else hours[0]
 

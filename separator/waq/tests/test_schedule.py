@@ -216,3 +216,85 @@ def test_flow_reminder_is_not_sent_while_the_flow_is_off(cfg, graph, hour):
     assert graph.calls == []
     lead.refresh_from_db()
     assert lead.state == WaqLead.STATE_CONFIRMATION_SENT
+
+
+# ------------------------------------------- the window by the browser's zone
+
+# 15:00 UTC: Dubai 19 (inside 9-20), Almaty (first zone of a Russian number) 20
+# (outside), New York 11 (inside), Los Angeles 8 (outside).
+NOW_15_UTC = datetime(2026, 10, 12, 15, 0, tzinfo=dt_timezone.utc)
+RU_PHONE = "+79161234567"
+AE_PHONE = "+971500000000"
+US_PHONE = "+12125550100"
+
+
+def test_window_follows_the_browser_zone_not_the_number():
+    # The number is Dubai (19, inside), the browser is Los Angeles (8, outside).
+    payload = {"client_timezone": "America/Los_Angeles"}
+    assert localtime.local_hour(AE_PHONE, NOW_15_UTC, payload) == 8
+    assert localtime.in_window(AE_PHONE, 9, 20, NOW_15_UTC) is True
+    assert localtime.in_window(AE_PHONE, 9, 20, NOW_15_UTC, payload=payload) is False
+    # And the other way round: a Russian number (Almaty 20, outside), browser Dubai (19, inside).
+    assert localtime.in_window(RU_PHONE, 9, 20, NOW_15_UTC) is False
+    assert localtime.in_window(RU_PHONE, 9, 20, NOW_15_UTC, payload={"client_timezone": "Asia/Dubai"}) is True
+    # The number is New York (11, inside), the browser is Los Angeles (8, outside).
+    assert localtime.in_window(US_PHONE, 9, 20, NOW_15_UTC, payload=payload) is False
+
+
+@pytest.mark.parametrize("phone", [AE_PHONE, RU_PHONE, US_PHONE, "garbage"])
+@pytest.mark.parametrize(
+    "payload",
+    [
+        None,
+        "client_timezone",
+        ["client_timezone", "Asia/Dubai"],
+        123,
+        {},
+        {"other": "Asia/Dubai"},
+        {"client_timezone": None},
+        {"client_timezone": "UTC"},
+        {"client_timezone": "Etc/GMT+3"},
+        {"client_timezone": "Not/AZone"},
+        {"client_timezone": 123},
+        {"client_timezone": ""},
+        {"client_timezone": "   "},
+    ],
+)
+@pytest.mark.parametrize("hour_utc", range(0, 24, 3))
+def test_unusable_browser_zone_changes_nothing(phone, payload, hour_utc):
+    now = NOW_15_UTC.replace(hour=hour_utc)
+    assert localtime.local_hour(phone, now, payload) == localtime.local_hour(phone, now)
+    assert localtime.in_window(phone, 9, 20, now, payload=payload) == localtime.in_window(phone, 9, 20, now)
+
+
+@pytest.fixture()
+def fixed_now(monkeypatch):
+    monkeypatch.setattr(timezone, "now", lambda: NOW_15_UTC)
+    return NOW_15_UTC
+
+
+def test_reminder_goes_out_by_the_browser_zone(cfg, graph, fixed_now):
+    # Russian number: Almaty 20 would be outside; the browser says Dubai, 19.
+    lead = sent_lead(200, phone=RU_PHONE, payload={"client_timezone": "Asia/Dubai"})
+    result = tasks.run_schedule()
+    assert result["sent"] == 1
+    assert len(graph.calls) == 1
+    lead.refresh_from_db()
+    assert lead.state == WaqLead.STATE_REMINDER_SENT
+
+
+def test_reminder_waits_by_the_browser_zone(cfg, graph, fixed_now):
+    # Dubai number would be inside (19); the browser says Los Angeles, 8.
+    lead = sent_lead(200, phone=AE_PHONE, payload={"client_timezone": "America/Los_Angeles"})
+    assert tasks.run_schedule()["outside_window"] == 1
+    assert graph.calls == []
+    lead.refresh_from_db()
+    assert lead.state == WaqLead.STATE_CONFIRMATION_SENT
+
+
+def test_reminder_without_browser_zone_is_as_before(cfg, graph, fixed_now):
+    # The same Russian number, no client_timezone (or an unusable one): Almaty 20, outside.
+    sent_lead(200, phone=RU_PHONE)
+    sent_lead(200, phone=RU_PHONE, payload={"client_timezone": "UTC"})
+    assert tasks.run_schedule()["outside_window"] == 2
+    assert graph.calls == []

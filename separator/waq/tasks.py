@@ -220,7 +220,9 @@ def run_schedule():
 
     outcomes = {}
     for lead in due:
-        if not localtime.in_window(lead.phone, cfg.reminder_window_start, cfg.reminder_window_end, now):
+        if not localtime.in_window(
+            lead.phone, cfg.reminder_window_start, cfg.reminder_window_end, now, payload=lead.payload
+        ):
             outcomes["outside_window"] = outcomes.get("outside_window", 0) + 1
             continue
         status = gate(lead.id, KIND_REMINDER).status
