@@ -1,6 +1,18 @@
 from django.contrib import admin
 
+from . import localtime
 from .models import WaqDialogue, WaqEvent, WaqFlow, WaqLead, WaqMediaCache, WaqMessage, WaqPhone, WaqSettings
+
+
+def _client_zone_text(phone, payload):
+    """The customer's zone and its source; a client_timezone the site sent
+    but the bot ignored is shown as well (payload is the lead's)."""
+    zone, source = localtime.client_timezone_with_source(phone, payload)
+    text = f"{zone.key} (by {source})"
+    raw = payload.get(localtime.CLIENT_TIMEZONE_KEY) if isinstance(payload, dict) else None
+    if raw not in (None, "") and source != localtime.SOURCE_BROWSER:
+        text += f"; client_timezone {str(raw)[:80]!r} ignored"
+    return text
 
 
 @admin.register(WaqSettings)
@@ -157,9 +169,13 @@ class WaqLeadAdmin(admin.ModelAdmin):
     )
     list_filter = ("state", "outcome_source", "delivery_status", "form_type", "site", "wa_allowed")
     search_fields = ("deal_id", "phone", "project", "campaign_id", "confirmation_wamid", "reminder_wamid")
-    readonly_fields = ("received_at",)
+    readonly_fields = ("received_at", "client_time_zone")
     raw_id_fields = ("flow",)
     inlines = [WaqEventInline]
+
+    @admin.display(description="customer time zone (warmup)")
+    def client_time_zone(self, obj):
+        return _client_zone_text(obj.phone, obj.payload)
 
 
 @admin.register(WaqPhone)
@@ -216,10 +232,15 @@ class WaqDialogueAdmin(admin.ModelAdmin):
     ordering = ("-started_at",)
 
     def get_readonly_fields(self, request, obj=None):
-        return [field.name for field in self.model._meta.fields if field.name != "state"]
+        return [field.name for field in self.model._meta.fields if field.name != "state"] + ["client_time_zone"]
 
     def has_add_permission(self, request):
         return False
+
+    @admin.display(description="customer time zone (warmup)")
+    def client_time_zone(self, obj):
+        lead = getattr(obj, "lead", None)
+        return _client_zone_text(obj.phone, lead.payload if lead is not None else None)
 
 
 @admin.register(WaqMediaCache)

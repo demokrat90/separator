@@ -2106,3 +2106,143 @@ def test_real_script_titles_typed_as_text_are_taps():
         assert [b["title"] for b in buttons] == [pdf_title, "Book a call"]
         for button in buttons:
             assert warmup.match_button(buttons, button["title"].lower()) == button["id"]
+
+
+# ------------------------- 10.12: the customer's zone from the lead (client_timezone)
+
+UK = "+447400123456"
+RU = "+79161234567"
+
+
+@pytest.mark.parametrize(
+    "phone, value, zone, source",
+    [
+        (RU, "Asia/Dubai", "Asia/Dubai", "browser"),  # a Russian number living in Dubai
+        (UK, None, "Europe/London", "phone"),
+        (UK, "missing", "Europe/London", "phone"),
+        (UK, "", "Europe/London", "phone"),
+        (UK, "   ", "Europe/London", "phone"),
+        (UK, "UTC", "Europe/London", "phone"),
+        (UK, "utc", "Europe/London", "phone"),
+        (UK, "Etc/GMT+3", "Europe/London", "phone"),
+        (UK, "Etc/UTC", "Europe/London", "phone"),
+        (UK, "etc/utc", "Europe/London", "phone"),
+        (UK, "GMT", "Europe/London", "phone"),
+        (UK, "gmt+0", "Europe/London", "phone"),
+        (UK, "GMT-0", "Europe/London", "phone"),
+        (UK, "GMT0", "Europe/London", "phone"),
+        (UK, "UCT", "Europe/London", "phone"),
+        (UK, "Universal", "Europe/London", "phone"),
+        (UK, "Zulu", "Europe/London", "phone"),
+        (UK, "Greenwich", "Europe/London", "phone"),
+        (UK, "Not/AZone", "Europe/London", "phone"),
+        (UK, 123, "Europe/London", "phone"),
+        (UK, ["Asia/Tokyo"], "Europe/London", "phone"),
+        (UK, {"zone": "Asia/Tokyo"}, "Europe/London", "phone"),
+        (UK, "x" * 500, "Europe/London", "phone"),
+        (UK, "../../etc/passwd", "Europe/London", "phone"),
+        (UK, "Asia/Tokyo\x00", "Europe/London", "phone"),
+        (CUSTOMER, "Not/AZone", "Asia/Dubai", "default"),  # an unknown country: Dubai
+        (CUSTOMER, "UTC", "Asia/Dubai", "default"),
+        (CUSTOMER, None, "Asia/Dubai", "default"),
+        (RU, "  europe/london  ", "Europe/London", "browser"),  # case and spaces
+        (RU, "ASIA/TOKYO", "Asia/Tokyo", "browser"),
+        (RU, "Europe/Kiev", "Europe/Kyiv", "browser"),  # old names by the current one
+        (RU, "Asia/Calcutta", "Asia/Kolkata", "browser"),
+        (RU, "America/Argentina/Buenos_Aires", "America/Argentina/Buenos_Aires", "browser"),
+    ],
+)
+def test_client_timezone_order_of_sources(phone, value, zone, source):
+    payload = dict(SALALAH_VILLA) if value == "missing" else {**SALALAH_VILLA, "client_timezone": value}
+    got, got_source = warmup.localtime.client_timezone_with_source(phone, payload)
+    assert (got.key, got_source) == (zone, source)
+    assert warmup.localtime.client_timezone(phone, payload).key == zone
+
+
+def test_client_timezone_without_a_payload_is_the_number_rule():
+    for phone in (UK, RU, CUSTOMER, "garbage", ""):
+        for payload in (None, {}, [], "Asia/Tokyo"):
+            assert warmup.localtime.client_timezone(phone, payload) == warmup.localtime.display_timezone(phone)
+
+
+@pytest.mark.parametrize(
+    "zone, city",
+    [
+        ("Europe/London", "London"),
+        ("America/Argentina/Buenos_Aires", "Buenos Aires"),
+        ("Asia/Kolkata", "Kolkata"),
+        ("Asia/Calcutta", "Kolkata"),
+        ("Europe/Kyiv", "Kyiv"),
+        ("Europe/Kiev", "Kyiv"),
+        ("America/New_York", "New York"),
+        ("Asia/Ho_Chi_Minh", "Ho Chi Minh"),
+    ],
+)
+def test_tz_label_names_any_browser_zone(zone, city):
+    payload = {"client_timezone": zone}
+    assert warmup.tz_label({"tz_label": "{city} time"}, RU, payload) == f"{city} time"
+    assert warmup.tz_label({}, RU, payload) == city
+
+
+def test_tz_label_without_client_timezone_is_as_before():
+    assert warmup.tz_label({"tz_label": "{city} time"}, UK, {"client_timezone": "Etc/UTC"}) == "London time"
+    assert warmup.tz_label({"tz_label": "{city} time"}, UK) == "London time"
+
+
+def _in_tokyo():
+    return {**SALALAH_VILLA, "client_timezone": "Asia/Tokyo"}
+
+
+def test_browser_zone_fills_tz_of_the_call_fallback_and_the_slot_booking(w):
+    """A UK number whose browser is in Tokyo: {tz} and the zone for people
+    are Tokyo's, not London's."""
+    payload = _in_tokyo()
+    dialogue = dialogue_for(w.flow, payload=payload, phone=UK)
+    tz = warmup.tz_label(w.flow.warmup_script, UK, payload)
+    assert "Tokyo" in tz and "London" not in tz
+    warmup.process(dialogue.id, tap("waq:go:@call", "Choose call time", "wamid.ASK"))
+    assert body_of(last(w.bot)) == node_text(w.flow, "call_fallback", tz=tz)
+    assert warmup.process(dialogue.id, tap("waq:go:@slot:1", "whatever", "wamid.B")) == "booked (sent)"
+    assert body_of(last(w.bot)) == node_text(w.flow, "booked_slot", slot="Tomorrow afternoon", tz=tz)
+    comments = comments_of(w.bot)
+    assert "AI: ЗАПИСЬ НА ЗВОНОК · Tomorrow afternoon (Asia/Tokyo)" in comments
+    assert not any("Europe/London" in comment for comment in comments)
+
+
+def test_browser_zone_in_a_typed_slot_booking(w):
+    payload = _in_tokyo()
+    dialogue = dialogue_for(w.flow, payload=payload, phone=UK)
+    tz = warmup.tz_label(w.flow.warmup_script, UK, payload)
+    warmup.process(dialogue.id, tap("waq:go:@call", "Choose call time", "wamid.ASK"))
+    assert warmup.process(dialogue.id, text_message("Thursday 3pm", "wamid.B")) == "booked (sent)"
+    assert body_of(last(w.bot)) == node_text(w.flow, "booked_slot", slot="Thursday 3pm", tz=tz)
+    assert any("Thursday 3pm (Asia/Tokyo)" in comment for comment in comments_of(w.bot))
+
+
+def test_browser_zone_in_the_form_booking_and_its_data(w):
+    w.flow.warmup_script["form_fields"] = {"day": "date", "time": "slot", "format": "format"}
+    w.flow.warmup_call_flow_id = "1234567890"
+    w.flow.warmup_call_flow_screen = "BOOK_CALL"
+    w.flow.warmup_script["flow_data"] = {"tz_label": "Times in {tz}", "min_date": "{min_date}"}
+    w.flow.save()
+    payload = _in_tokyo()
+    dialogue = dialogue_for(w.flow, payload=payload, phone=UK)
+    tz = warmup.tz_label(w.flow.warmup_script, UK, payload)
+    warmup.process(dialogue.id, tap("waq:go:@call", message_id="wamid.A"))
+    data = last(w.bot)["interactive"]["action"]["parameters"]["flow_action_payload"]["data"]
+    tokyo_today = timezone.now().astimezone(warmup.localtime.client_timezone(UK, payload)).date()
+    assert data == {"tz_label": f"Times in {tz}", "min_date": (tokyo_today + timedelta(days=1)).isoformat()}
+    form = {"date": "2026-12-11", "slot": "10:30", "format": "Zoom", "flow_token": f"waq:{dialogue.id}"}
+    message = {"id": "wamid.F", "type": "interactive", "text": hooks.FORM_TEXT, "payload": "waq:form", "form": form}
+    assert warmup.process(dialogue.id, message) == "booked (sent)"
+    assert body_of(last(w.bot)) == node_text(w.flow, "booked", day="Fri 11 Dec", time="10:30", format="Zoom", tz=tz)
+    assert "AI: ЗАПИСЬ НА ЗВОНОК · Fri 11 Dec, 10:30, Zoom (Asia/Tokyo)" in comments_of(w.bot)
+
+
+def test_blank_browser_zone_keeps_the_number_in_the_booking(w):
+    payload = {**SALALAH_VILLA, "client_timezone": "Etc/UTC"}
+    dialogue = dialogue_for(w.flow, payload=payload, phone=UK)
+    warmup.process(dialogue.id, tap("waq:go:@call", "Choose call time", "wamid.ASK"))
+    assert body_of(last(w.bot)) == node_text(w.flow, "call_fallback", tz=warmup.tz_label(w.flow.warmup_script, UK))
+    warmup.process(dialogue.id, tap("waq:go:@slot:1", "whatever", "wamid.B"))
+    assert "AI: ЗАПИСЬ НА ЗВОНОК · Tomorrow afternoon (Europe/London)" in comments_of(w.bot)

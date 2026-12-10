@@ -144,7 +144,7 @@ class Command(BaseCommand):
             )
             summary.append(
                 f"- {result['carousel'].get('kind')}: {len(cards)} cards, longest text {longest}/160; "
-                f"tz {result.get('tz')}"
+                f"tz {result.get('tz')} ({result.get('tz_zone')}, by {result.get('tz_source')})"
             )
             summary.append(f"- cards: {', '.join(c['id'] for c in cards) or '—'}")
             summary.append(
@@ -199,7 +199,10 @@ class Command(BaseCommand):
                 problems.append(f"{label}: {exc}")
                 return None
 
-        result["tz"] = attempt("tz", lambda: warmup.tz_label(script, phone))
+        result["tz"] = attempt("tz", lambda: warmup.tz_label(script, phone, payload))
+        zone, source = warmup.localtime.client_timezone_with_source(phone, payload)
+        result["tz_zone"] = zone.key
+        result["tz_source"] = source
         stock_problem = homes.stock_problem(flow.warmup_homes, flow.warmup_prices_max_age_days, today)
         picked, exact = (
             homes.pick_with_match(flow.warmup_homes, payload, scenario.max_cards(script))
@@ -305,7 +308,7 @@ class Command(BaseCommand):
         message = attempt(
             "booked",
             lambda: warmup.node_message(
-                ctx, "booked", {**sample_values, **form_ready, "summary": warmup.form_summary(script, form, phone)}
+                ctx, "booked", {**sample_values, **form_ready, "summary": warmup.form_summary(script, form, phone, payload)}
             ),
         )
         result["booked_on_sample_form"] = {"form": form, "message": _message_dump(message) if message else None}
@@ -362,7 +365,7 @@ class Command(BaseCommand):
             "slot_wanted": slot_wanted,
             "answers": [],
         }
-        zone = getattr(warmup.localtime.display_timezone(phone), "key", "") or warmup.localtime.DEFAULT_TZ
+        zone = warmup.zone_name(phone, ctx.lead.payload)
         for text in SAMPLE_TYPED:
             kind, value = warmup.read_typed(text, asked.buttons, slot_wanted)
             entry = {"text": text, "kind": kind}

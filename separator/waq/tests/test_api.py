@@ -8,7 +8,7 @@ import time
 import pytest
 from django.urls import reverse
 
-from separator.waq import tasks
+from separator.waq import localtime, tasks
 from separator.waq.models import WaqLead, WaqSettings
 
 from .conftest import CUSTOMER
@@ -528,3 +528,52 @@ def test_channel_reason_has_a_trace_text():
     from separator.waq import trace
 
     assert trace.reason_text("channel_not_whatsapp") == "клиент выбрал не WhatsApp"
+
+
+# ------------------------- 10.12: client_timezone (the browser's zone) never rejects a lead
+
+_UK = "+447400123456"
+
+
+def test_client_timezone_is_kept_with_the_lead(client, queued):
+    body = {**BODY, "deal_id": 7001, "phone": "+79161234567", "client_timezone": "Europe/London"}
+    assert post(client, body).status_code == 202
+    lead = WaqLead.objects.get(deal_id=7001)
+    assert lead.payload["client_timezone"] == "Europe/London"
+    assert localtime.client_timezone_with_source(lead.phone, lead.payload) == (
+        localtime.ZoneInfo("Europe/London"),
+        localtime.SOURCE_BROWSER,
+    )
+
+
+@pytest.mark.parametrize(
+    "value", ["missing", "", None, 123, ["x"], "x" * 500, "Not/AZone", {"tz": "Asia/Tokyo"}, True, "Etc/UTC"]
+)
+def test_unusable_client_timezone_is_accepted_and_the_number_decides(client, queued, value):
+    body = {**BODY, "deal_id": 7002, "phone": _UK}
+    if value != "missing":
+        body["client_timezone"] = value
+    response = post(client, body)
+    assert response.status_code == 202
+    assert response.json() == {"status": "queued"}
+    lead = WaqLead.objects.get(deal_id=7002)
+    assert localtime.client_timezone_with_source(lead.phone, lead.payload) == (
+        localtime.ZoneInfo("Europe/London"),
+        localtime.SOURCE_PHONE,
+    )
+
+
+def test_admin_shows_the_customer_zone_and_an_ignored_value(admin_client, client, queued):
+    from separator.waq import warmup
+
+    post(client, {**BODY, "deal_id": 7003, "phone": "+79161234567", "client_timezone": "Europe/London"})
+    post(client, {**BODY, "deal_id": 7004, "phone": _UK, "client_timezone": "Etc/UTC"})
+    by_browser = WaqLead.objects.get(deal_id=7003)
+    page = admin_client.get(reverse("admin:waq_waqlead_change", args=[by_browser.pk])).content.decode()
+    assert "Europe/London (by browser)" in page
+    utc = WaqLead.objects.get(deal_id=7004)
+    page = admin_client.get(reverse("admin:waq_waqlead_change", args=[utc.pk])).content.decode()
+    assert "Europe/London (by phone); client_timezone &#x27;Etc/UTC&#x27; ignored" in page
+    dialogue = warmup.create_dialogue(by_browser, by_browser.received_at)
+    page = admin_client.get(reverse("admin:waq_waqdialogue_change", args=[dialogue.pk])).content.decode()
+    assert "Europe/London (by browser)" in page

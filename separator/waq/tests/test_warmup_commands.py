@@ -125,3 +125,34 @@ def test_dryrun_shows_a_typed_time_after_choose_call_time(tmp_path):
     assert "typed after «Choose call time» (call_fallback, model off, day and time read: yes)" in (
         tmp_path / "summary.md"
     ).read_text(encoding="utf-8")
+
+
+def test_dryrun_takes_client_timezone_from_the_payload(tmp_path):
+    """10.12: a lead's client_timezone (the browser's zone) beats its number;
+    the summary shows the zone and where it came from."""
+    leads = json.loads((FIXTURES / "warmup_leads.json").read_text(encoding="utf-8"))["leads"]
+    first = {**leads[0], "deal_id": 9101, "payload": {**leads[0]["payload"], "phone_cc": "+44", "client_timezone": "Asia/Tokyo"}}
+    blank = {**leads[0], "deal_id": 9102, "payload": {**leads[0]["payload"], "phone_cc": "+44", "client_timezone": "UTC"}}
+    payload_file = tmp_path / "leads.json"
+    payload_file.write_text(json.dumps({"leads": [first, blank]}), encoding="utf-8")
+    out = tmp_path / "out"
+    call_command(
+        "waq_warmup_dryrun",
+        "--campaign", "24553754792",
+        "--payload", str(payload_file),
+        "--script", str(FIXTURES / "warmup_script.json"),
+        "--homes", str(FIXTURES / "warmup_homes.json"),
+        "--out", str(out),
+        "--today", "2026-12-09",
+        stdout=StringIO(),
+    )
+    tokyo = json.loads((out / "9101.json").read_text(encoding="utf-8"))
+    assert (tokyo["tz"], tokyo["tz_zone"], tokyo["tz_source"]) == ("Tokyo TZ", "Asia/Tokyo", "browser")
+    assert "(Tokyo TZ)" in tokyo["booked_on_sample_form"]["message"]["readable"]
+    slot = next(e for e in tokyo["typed_after_call"]["answers"] if e["text"] == "Thursday 3pm")
+    assert "Tokyo TZ" in slot["message"]["readable"]
+    london = json.loads((out / "9102.json").read_text(encoding="utf-8"))
+    assert (london["tz"], london["tz_zone"], london["tz_source"]) == ("London TZ", "Europe/London", "phone")
+    summary = (out / "summary.md").read_text(encoding="utf-8")
+    assert "tz Tokyo TZ (Asia/Tokyo, by browser)" in summary
+    assert "tz London TZ (Europe/London, by phone)" in summary

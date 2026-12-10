@@ -209,11 +209,19 @@ def _settings():
 # ---------------------------------------------------------------- placeholders
 
 
-def tz_label(script, phone):
-    """{tz}: the short city of the customer's time zone (by the number's
-    country code), through the script's tz_label (just "{city}" if not set:
-    any wording around it belongs to the script)."""
-    key = getattr(localtime.display_timezone(phone), "key", "") or localtime.DEFAULT_TZ
+def zone_name(phone, payload=None):
+    """The IANA name of the customer's zone (localtime.client_timezone: the
+    lead's client_timezone, else the number's country, else Asia/Dubai)."""
+    return getattr(localtime.client_timezone(phone, payload), "key", "") or localtime.DEFAULT_TZ
+
+
+def tz_label(script, phone, payload=None):
+    """{tz}: the short city of the customer's time zone (zone_name: the
+    browser's zone from the lead, else by the number's country code) - the
+    last part of the IANA name, "_" as spaces ("America/Argentina/Buenos_Aires"
+    -> "Buenos Aires") - through the script's tz_label (just "{city}" if not
+    set: any wording around it belongs to the script)."""
+    key = zone_name(phone, payload)
     city = key.split("/")[-1].replace("_", " ")
     template = script.get("tz_label") if isinstance(script.get("tz_label"), str) else "{city}"
     return scenario.render(template, {"city": city})
@@ -221,7 +229,7 @@ def tz_label(script, phone):
 
 def _base_values(ctx):
     """Every node: {tz} and the stock's prices ({usd_<id>}..., homes.stock_values)."""
-    return {**homes.stock_values(ctx.flow.warmup_homes), "tz": tz_label(ctx.script, ctx.lead.phone)}
+    return {**homes.stock_values(ctx.flow.warmup_homes), "tz": tz_label(ctx.script, ctx.lead.phone, ctx.lead.payload)}
 
 
 def _card_values(ctx, card):
@@ -381,10 +389,10 @@ def flow_data(ctx, today=None):
     raw = ctx.script.get("flow_data") if isinstance(ctx.script.get("flow_data"), dict) else {}
     if not raw:
         return {}
-    zone = localtime.display_timezone(ctx.lead.phone)
+    zone = localtime.client_timezone(ctx.lead.phone, ctx.lead.payload)
     today = today or timezone.now().astimezone(zone).date()
     values = {
-        "tz": tz_label(ctx.script, ctx.lead.phone),
+        "tz": tz_label(ctx.script, ctx.lead.phone, ctx.lead.payload),
         "min_date": (today + timedelta(days=1)).isoformat(),
         "max_date": (today + timedelta(days=FLOW_DATA_DAYS_AHEAD)).isoformat(),
     }
@@ -650,6 +658,12 @@ def _set_state(dialogue_id, state, only_from=WaqDialogue.ANSWERING_STATES, **fie
             setattr(dialogue, name, value)
         dialogue.save(update_fields=["state", *fields])
         return dialogue
+
+
+def _lead_payload(dialogue):
+    """The lead's payload of a dialogue ({} without one): client_timezone."""
+    lead = getattr(dialogue, "lead", None)  # no lead: RelatedObjectDoesNotExist is an AttributeError
+    return lead.payload if lead is not None and isinstance(lead.payload, dict) else {}
 
 
 def _lead(dialogue):
@@ -1245,7 +1259,7 @@ def form_values(script, form):
     return values
 
 
-def form_summary(script, form, phone):
+def form_summary(script, form, phone, payload=None):
     """For people (comment, notification): the chosen values, the zone name."""
     values = form_values(script, form)
     parts = [values[key] for key in ("day", "time", "format") if key in values]
@@ -1257,17 +1271,17 @@ def form_summary(script, form, phone):
         if key in used or key == "flow_token" or value in (None, "", [], {}):
             continue
         parts.append(format_form_value(value) if not isinstance(value, (list, dict)) else json.dumps(value))
-    zone = getattr(localtime.display_timezone(phone), "key", "") or localtime.DEFAULT_TZ
+    zone = zone_name(phone, payload)
     return f"{', '.join(parts)} ({zone})" if parts else f"({zone})"
 
 
 def booking_form(dialogue_id, form):
     form = form if isinstance(form, dict) else {}
-    dialogue = WaqDialogue.objects.select_related("flow").get(pk=dialogue_id)
+    dialogue = WaqDialogue.objects.select_related("flow", "lead").get(pk=dialogue_id)
     script = dialogue.flow.warmup_script if dialogue.flow and isinstance(dialogue.flow.warmup_script, dict) else {}
     token_ok = form.get("flow_token") == f"waq:{dialogue_id}"
     values = form_values(script, form)
-    summary = form_summary(script, form, dialogue.phone)
+    summary = form_summary(script, form, dialogue.phone, _lead_payload(dialogue))
     return _book(dialogue_id, {"form": form}, "booked", {**values, "summary": summary}, summary, token_ok)
 
 
@@ -1292,8 +1306,8 @@ def booking_slot(dialogue_id, slot, said=""):
     slot = (slot or "").strip()
     if not slot:
         return send_node(dialogue_id, "call").status
-    dialogue = WaqDialogue.objects.get(pk=dialogue_id)
-    zone = getattr(localtime.display_timezone(dialogue.phone), "key", "") or localtime.DEFAULT_TZ
+    dialogue = WaqDialogue.objects.select_related("lead").get(pk=dialogue_id)
+    zone = zone_name(dialogue.phone, _lead_payload(dialogue))
     summary = f"{slot} ({zone})"
     booking = {"slot": slot}
     people = summary
