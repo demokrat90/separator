@@ -468,6 +468,24 @@ def test_script_validation_catches_shape_errors(script):
     assert "carousel.card_body_from: more than 2 line breaks" in joined
 
 
+def test_updates_action_is_refused_like_any_unknown_action(script):
+    """Monthly updates were removed: @updates is an unknown action now, an
+    updates_done node is just an extra node (no longer required)."""
+    assert "updates_done" not in scenario.REQUIRED_NODES
+    assert "@updates" not in scenario.ACTIONS
+    assert scenario.validate(script) == []
+    for node_id in ("notready", "nudge", "guide"):
+        old = copy.deepcopy(script)
+        old["nodes"][node_id]["buttons"].insert(0, {"title": "Some updates", "go": "@updates"})
+        unknown = copy.deepcopy(script)
+        unknown["nodes"][node_id]["buttons"].insert(0, {"title": "Some updates", "go": "@nonsense"})
+        assert scenario.validate(old) == [f"nodes.{node_id}.buttons[0]: unknown action @updates"]
+        assert scenario.validate(unknown) == [f"nodes.{node_id}.buttons[0]: unknown action @nonsense"]
+    extra = copy.deepcopy(script)
+    extra["nodes"]["updates_done"] = {"text": "TEST EXTRA", "buttons": []}
+    assert scenario.validate(extra) == []
+
+
 def test_comments_and_drafts_are_skipped(script):
     draft = copy.deepcopy(script)
     draft["_note"] = "a comment"

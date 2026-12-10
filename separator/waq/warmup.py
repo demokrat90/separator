@@ -6,8 +6,8 @@ With it the bot keeps talking inside the WhatsApp 24 h window:
   start      carousel of homes for the quiz answers (homes.py), then the
              `bridge` node after bridge_delay_seconds if the customer is silent;
   buttons    nodes of the script (scenario.py) and the actions @call, @slot,
-             @updates, @stop, @other_coast, @human; card buttons "PDF & floor
-             plan" (plan image / document) and "Book a call" (form);
+             @stop, @other_coast, @human; card buttons "PDF & floor plan"
+             (plan image / document) and "Book a call" (form);
   form       a WhatsApp Flow answer (nfm_reply) books a call: the bot is out;
   free text  an answer by the model from the flow's facts (agent.py), or
              `holding` + a person is notified; with the model off, a day and
@@ -1075,8 +1075,6 @@ def _slot_title(dialogue_id, button_id, fallback_title):
 def action(dialogue_id, name):
     if name == scenario.ACTION_CALL:
         return send_node(dialogue_id, "call").status
-    if name == scenario.ACTION_UPDATES:
-        return updates(dialogue_id)
     if name == scenario.ACTION_STOP:
         return stop(dialogue_id)
     if name == scenario.ACTION_OTHER_COAST:
@@ -1087,12 +1085,6 @@ def action(dialogue_id, name):
         return booking_slot(dialogue_id, "")
     logger.error("waq: unknown warmup action %s", name)
     return "unknown action"
-
-
-def updates(dialogue_id):
-    if _set_state(dialogue_id, WaqDialogue.STATE_QUIET, updates_opt_in_at=timezone.now()) is None:
-        return "silent"
-    return send_node(dialogue_id, "updates_done").status
 
 
 def stop(dialogue_id):
@@ -1454,8 +1446,6 @@ def free_text(dialogue_id, question):
         return send_node(dialogue_id, "bot").status
     if kind == agent.ACTION_CALL:
         return action(dialogue_id, scenario.ACTION_CALL)
-    if kind == agent.ACTION_UPDATES:
-        return action(dialogue_id, scenario.ACTION_UPDATES)
     if kind == agent.ACTION_STOP:
         return action(dialogue_id, scenario.ACTION_STOP)
     if kind == agent.ACTION_HUMAN:

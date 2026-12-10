@@ -69,14 +69,15 @@ class WaqFlowAdmin(admin.ModelAdmin):
         "name",
         "enabled",
         "warmup_enabled",
+        "whatsapp_channel_only",
         "responsible_user_id",
         "qualified_stage_id",
         "test_phones",
     )
-    list_filter = ("enabled", "warmup_enabled")
+    list_filter = ("enabled", "warmup_enabled", "whatsapp_channel_only")
     search_fields = ("campaign_id", "name")
     fieldsets = (
-        (None, {"fields": ("campaign_id", "name", "enabled", "test_phones")}),
+        (None, {"fields": ("campaign_id", "name", "enabled", "whatsapp_channel_only", "test_phones")}),
         ("Bitrix", {"fields": ("responsible_user_id", "qualified_stage_id", "project_fallback")}),
         (
             "Bot replies (empty = do not reply)",

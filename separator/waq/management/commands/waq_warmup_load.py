@@ -111,7 +111,10 @@ class Command(BaseCommand):
                     updates[field] = text
                     report.append(f"{field}: {len(getattr(flow, field))} -> {len(text)} chars")
         out = self.stdout
-        out.write(f"flow {flow.campaign_id} ({flow.name}), warmup_enabled={flow.warmup_enabled}")
+        out.write(
+            f"flow {flow.campaign_id} ({flow.name}), warmup_enabled={flow.warmup_enabled}, "
+            f"whatsapp_channel_only={flow.whatsapp_channel_only}"
+        )
         if not updates:
             out.write("nothing to change")
             return

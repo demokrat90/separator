@@ -513,14 +513,29 @@ def test_booking_with_a_failing_deal_update(w):
     assert any("deal was not updated" in alert for alert in w.bot.alerts)
 
 
-def test_updates_goes_quiet_and_still_answers(w):
+def test_notready_has_call_and_stop_and_both_taps_work(w):
+    """No subscription: "Not ready yet" offers a call or no more messages."""
     dialogue = dialogue_for(w.flow)
-    warmup.process(dialogue.id, tap("waq:go:@updates", message_id="wamid.A"))
-    assert body_of(last(w.bot)) == node_text(w.flow, "updates_done")
-    dialogue.refresh_from_db()
-    assert dialogue.state == WaqDialogue.STATE_QUIET and dialogue.updates_opt_in_at
-    warmup.process(dialogue.id, tap("waq:go:why", message_id="wamid.B"))
-    assert body_of(last(w.bot)) == node_text(w.flow, "why")
+    assert warmup.process(dialogue.id, tap("waq:go:notready", message_id="wamid.A")) == warmup.SENT
+    payload = last(w.bot)
+    assert body_of(payload) == node_text(w.flow, "notready")
+    assert button_ids(payload) == ["waq:go:@call", "waq:go:@stop"]
+    warmup.process(dialogue.id, tap("waq:go:@call", message_id="wamid.B"))
+    assert body_of(last(w.bot)) == node_text(w.flow, "call_fallback")
+    assert state(dialogue) == WaqDialogue.STATE_ACTIVE
+    other = dialogue_for(w.flow, phone=CUSTOMER_2)
+    warmup.process(other.id, tap("waq:go:notready", message_id="wamid.C"))
+    assert warmup.process(other.id, tap("waq:go:@stop", message_id="wamid.D")) == "stopped (sent)"
+    assert body_of(last(w.bot)) == node_text(w.flow, "stop_done")
+    assert state(other) == WaqDialogue.STATE_STOPPED
+
+
+def test_a_stale_updates_tap_is_an_unknown_action(w):
+    """@updates is gone: a tap of an old button sends nothing and changes nothing."""
+    dialogue = dialogue_for(w.flow)
+    assert warmup.process(dialogue.id, tap("waq:go:@updates", message_id="wamid.A")) == "unknown action"
+    assert payloads(w.bot) == []
+    assert state(dialogue) == WaqDialogue.STATE_ACTIVE
 
 
 @pytest.mark.parametrize("message", [tap("waq:go:@stop"), text_message(" Stop "), text_message("UNSUBSCRIBE")])
@@ -810,7 +825,7 @@ def test_the_model_never_sees_the_number_or_the_name(llm_on, django_capture_on_c
     "answer, node, state_after",
     [
         ({"action": "call"}, "call_fallback", WaqDialogue.STATE_ACTIVE),
-        ({"action": "updates"}, "updates_done", WaqDialogue.STATE_QUIET),
+        ({"action": "updates"}, "holding", WaqDialogue.STATE_ACTIVE),  # no such action any more: a person
         ({"action": "stop"}, "stop_done", WaqDialogue.STATE_STOPPED),
         ({"action": "human"}, "human_done", WaqDialogue.STATE_HUMAN),
         ({"action": "bot"}, "bot", WaqDialogue.STATE_ACTIVE),
@@ -924,6 +939,39 @@ def test_agent_reply_parses_structured_output(settings, monkeypatch):
         agent.reply("", [], "q", lead)
 
 
+def test_agent_has_no_updates_action_and_refuses_it(settings, monkeypatch):
+    """The subscription is gone: the model is not offered "updates", and an
+    answer with it is refused like any unknown action (holding + alert)."""
+    import anthropic
+
+    settings.ANTHROPIC_API_KEY = "test-key"
+    assert "updates" not in agent.ACTIONS
+    assert "updates" not in agent.OUTPUT_SCHEMA["properties"]["action"]["enum"]
+    assert "- updates:" not in agent.SYSTEM_PROMPT
+    # "Later / not ready" must not land in the stop list: the prompt sends it to unsure.
+    assert '"send news later" is NOT stop: use unsure.' in agent.SYSTEM_PROMPT
+
+    class Block:
+        type = "text"
+        text = json.dumps({"action": "updates", "text": "", "when": "", "reason": "later"})
+
+    class Response:
+        stop_reason = "end_turn"
+        content = [Block()]
+
+    class Client:
+        def __init__(self, **kwargs):
+            self.messages = self
+
+        def create(self, **kwargs):
+            return Response()
+
+    monkeypatch.setattr(anthropic, "Anthropic", Client)
+    with pytest.raises(agent.AgentUnavailable) as caught:
+        agent.reply("FACTS", [], "send me news later", WaqLead(phone=CUSTOMER, name="Test Person"))
+    assert caught.value.kind == "bad_answer"
+
+
 # ---------------------------------------------------------------------- nudge
 
 
@@ -936,7 +984,7 @@ def test_nudge_once_inside_its_window_and_only_to_the_silent(w):
     tasks.run_schedule()
     assert [p["to"] for p in payloads(w.bot)] == [CUSTOMER.lstrip("+")]
     assert body_of(last(w.bot)) == node_text(w.flow, "nudge")
-    assert button_ids(last(w.bot)) == ["waq:go:guide", "waq:go:@updates", "waq:go:@stop"]
+    assert button_ids(last(w.bot)) == ["waq:go:guide", "waq:go:@stop"]
     tasks.run_schedule()
     assert len(payloads(w.bot)) == 1
     for dialogue in (early, late, wrote):
@@ -944,6 +992,23 @@ def test_nudge_once_inside_its_window_and_only_to_the_silent(w):
         assert dialogue.nudge_sent_at is None
     due.refresh_from_db()
     assert due.nudge_sent_at is not None
+
+
+def test_nudge_with_two_buttons_is_valid_and_its_taps_work(w):
+    """nudge = a node button and @stop (no subscription); guide = @call and @stop."""
+    assert scenario.validate(w.flow.warmup_script) == []
+    nodes = scenario.nodes(w.flow.warmup_script)
+    assert [b["go"] for b in nodes["nudge"]["buttons"]] == ["guide", scenario.ACTION_STOP]
+    assert [b["go"] for b in nodes["guide"]["buttons"]] == [scenario.ACTION_CALL, scenario.ACTION_STOP]
+    dialogue = dialogue_for(w.flow, last_inbound_at=timezone.now() - timedelta(minutes=1300))
+    tasks.run_schedule()
+    assert body_of(last(w.bot)) == node_text(w.flow, "nudge")
+    assert button_ids(last(w.bot)) == ["waq:go:guide", "waq:go:@stop"]
+    assert warmup.process(dialogue.id, tap("waq:go:guide", message_id="wamid.G")) == warmup.SENT
+    assert body_of(last(w.bot)) == node_text(w.flow, "guide")
+    assert button_ids(last(w.bot)) == ["waq:go:@call", "waq:go:@stop"]
+    assert warmup.process(dialogue.id, tap("waq:go:@stop", message_id="wamid.S")) == "stopped (sent)"
+    assert state(dialogue) == WaqDialogue.STATE_STOPPED
 
 
 def test_failed_nudge_is_never_repeated(w):
@@ -2021,6 +2086,12 @@ def test_real_script_titles_typed_as_text_are_taps():
         "Renting it out", "Payment & buying", "Compare the resorts",
     ]
     assert [b["title"] for b in scenario.nodes(script)["holding"]["buttons"]] == ["Choose call time"]
+    # No subscription (10.12): no @updates button, no updates_done node.
+    real_nodes = scenario.nodes(script)
+    assert "updates_done" not in real_nodes
+    assert [b["go"] for b in real_nodes["notready"]["buttons"]] == ["@call", "@stop"]
+    assert [b["go"] for b in real_nodes["nudge"]["buttons"]] == ["guide", "@stop"]
+    assert [b["go"] for b in real_nodes["guide"]["buttons"]] == ["@call", "@stop"]
     checked = 0
     for node_id, node in scenario.nodes(script).items():
         buttons = warmup._reply_buttons(node_id, node, None, script)

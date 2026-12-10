@@ -33,7 +33,6 @@ REQUIRED_NODES = (
     "card_call",
     "booked",
     "booked_slot",
-    "updates_done",
     "stop_done",
     "holding",
     "bot",
@@ -43,12 +42,11 @@ REQUIRED_NODES = (
 EMPTY_TEXT_ALLOWED = ("stop_done",)
 
 ACTION_CALL = "@call"
-ACTION_UPDATES = "@updates"
 ACTION_STOP = "@stop"
 ACTION_OTHER_COAST = "@other_coast"
 ACTION_HUMAN = "@human"
 ACTION_SLOT = "@slot"
-ACTIONS = (ACTION_CALL, ACTION_UPDATES, ACTION_STOP, ACTION_OTHER_COAST, ACTION_HUMAN, ACTION_SLOT)
+ACTIONS = (ACTION_CALL, ACTION_STOP, ACTION_OTHER_COAST, ACTION_HUMAN, ACTION_SLOT)
 
 # Meta Cloud API limits.
 BUTTON_TITLE_MAX = 20

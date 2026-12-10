@@ -28,6 +28,7 @@ logger = logging.getLogger("django")
 REASONS = {
     "manual_stop": "поток выключен",
     "test_only": "номер не в тестовом списке",
+    "channel_not_whatsapp": "клиент выбрал не WhatsApp",
     "stale": "заявка старше 30 минут",
     "stoplist": "номер в стоп-листе",
     "contacted_30d": "этому номеру уже писали за 30 дней",

@@ -59,6 +59,11 @@ class Migration(migrations.Migration):
         ),
         migrations.AddField(
             model_name='waqflow',
+            name='whatsapp_channel_only',
+            field=models.BooleanField(db_default=False, default=False, help_text='Брать заявку, только если канал пустой или WhatsApp'),
+        ),
+        migrations.AddField(
+            model_name='waqflow',
             name='warmup_facts',
             field=models.TextField(db_default='', blank=True, default='', help_text='Факты для LLM, приватно'),
         ),
@@ -121,7 +126,7 @@ class Migration(migrations.Migration):
                 ('id', models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
                 ('phone', models.CharField(db_index=True, max_length=32)),
                 ('deal_id', models.PositiveBigIntegerField()),
-                ('state', models.CharField(choices=[('active', 'active'), ('quiet', 'quiet (monthly updates)'), ('stopped', 'stopped'), ('operator', 'operator took over'), ('booked', 'booked'), ('fallback', 'fallback (no carousel)'), ('human', 'asked for a person'), ('closed', 'closed')], db_index=True, default='active', max_length=16)),
+                ('state', models.CharField(choices=[('active', 'active'), ('stopped', 'stopped'), ('operator', 'operator took over'), ('booked', 'booked'), ('fallback', 'fallback (no carousel)'), ('human', 'asked for a person'), ('closed', 'closed')], db_index=True, default='active', max_length=16)),
                 ('started_at', models.DateTimeField(db_index=True, default=django.utils.timezone.now)),
                 ('last_inbound_at', models.DateTimeField()),
                 ('inbound_count', models.PositiveIntegerField(default=0)),
@@ -130,7 +135,6 @@ class Migration(migrations.Migration):
                 ('bridge_sent_at', models.DateTimeField(blank=True, null=True)),
                 ('nudge_sent_at', models.DateTimeField(blank=True, null=True)),
                 ('holding_sent_at', models.DateTimeField(blank=True, null=True)),
-                ('updates_opt_in_at', models.DateTimeField(blank=True, null=True)),
                 ('stopped_at', models.DateTimeField(blank=True, null=True)),
                 ('operator_at', models.DateTimeField(blank=True, null=True)),
                 ('human_at', models.DateTimeField(blank=True, null=True)),

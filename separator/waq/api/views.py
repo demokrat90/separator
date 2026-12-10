@@ -197,6 +197,17 @@ def _created_at(value):
     return parsed
 
 
+# A flow with whatsapp_channel_only takes a lead only if the customer chose
+# WhatsApp or no channel at all; any other choice stays with the managers.
+REASON_CHANNEL_NOT_WHATSAPP = "channel_not_whatsapp"
+
+
+def _channel_is_whatsapp(preferred):
+    """Empty / None or "whatsapp" (case and spaces ignored)."""
+    channel = (preferred or "").strip().casefold()
+    return channel in ("", "whatsapp")
+
+
 def _bounded_payload(payload):
     try:
         encoded = json.dumps(payload, ensure_ascii=False)
@@ -299,6 +310,12 @@ def lead(request):
         blocked = True
         values["state"] = WaqLead.STATE_BLOCKED
         values["block_reason"] = "unknown_campaign"
+    elif flow is not None and flow.whatsapp_channel_only and not _channel_is_whatsapp(values["preferred_channel"]):
+        # The customer chose another channel (email, telegram...): the bot
+        # never writes, the managers handle the lead as before.
+        blocked = True
+        values["state"] = WaqLead.STATE_BLOCKED
+        values["block_reason"] = REASON_CHANNEL_NOT_WHATSAPP
     elif not (flow.enabled if flow is not None else WaqSettings.load().enabled):
         # Manual stop at the moment of arrival: recorded only, never sent later.
         # A lead with a flow follows the flow's switch, any other the global one.

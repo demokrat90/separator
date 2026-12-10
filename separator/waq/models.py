@@ -131,6 +131,14 @@ class WaqFlow(models.Model):
             "(not empty without a single number = to nobody)"
         ),
     )
+    # On: the flow takes a lead only if its preferred_channel is empty or
+    # "whatsapp" (case and spaces ignored); any other channel is blocked on
+    # arrival (channel_not_whatsapp) and stays with the managers.
+    # db_default: the code running before this release inserts flows without
+    # this column; the database fills it.
+    whatsapp_channel_only = models.BooleanField(
+        default=False, db_default=False, help_text="Брать заявку, только если канал пустой или WhatsApp"
+    )
 
     notify_bitrix_user_id = models.PositiveIntegerField(null=True, blank=True)
     notify_telegram = models.BooleanField(default=False)
@@ -483,13 +491,12 @@ class WaqMessage(models.Model):
 class WaqDialogue(models.Model):
     """The warmup dialogue of one qualified lead (warmup.py), one per lead.
 
-    The bot answers inbound messages only in `active` and `quiet`; every other
-    state means the bot is out (the customer's messages reach people in the
-    open line anyway).
+    The bot answers inbound messages only in `active`; every other state means
+    the bot is out (the customer's messages reach people in the open line
+    anyway).
     """
 
     STATE_ACTIVE = "active"
-    STATE_QUIET = "quiet"  # chose Monthly updates
     STATE_STOPPED = "stopped"
     STATE_OPERATOR = "operator"  # a person wrote in the open line
     STATE_BOOKED = "booked"
@@ -498,7 +505,6 @@ class WaqDialogue(models.Model):
     STATE_CLOSED = "closed"
     STATE_CHOICES = [
         (STATE_ACTIVE, "active"),
-        (STATE_QUIET, "quiet (monthly updates)"),
         (STATE_STOPPED, "stopped"),
         (STATE_OPERATOR, "operator took over"),
         (STATE_BOOKED, "booked"),
@@ -506,7 +512,7 @@ class WaqDialogue(models.Model):
         (STATE_HUMAN, "asked for a person"),
         (STATE_CLOSED, "closed"),
     ]
-    ANSWERING_STATES = (STATE_ACTIVE, STATE_QUIET)
+    ANSWERING_STATES = (STATE_ACTIVE,)
 
     lead = models.OneToOneField(WaqLead, on_delete=models.CASCADE, related_name="dialogue")
     phone = models.CharField(max_length=32, db_index=True)
@@ -526,7 +532,6 @@ class WaqDialogue(models.Model):
     bridge_sent_at = models.DateTimeField(null=True, blank=True)
     nudge_sent_at = models.DateTimeField(null=True, blank=True)
     holding_sent_at = models.DateTimeField(null=True, blank=True)
-    updates_opt_in_at = models.DateTimeField(null=True, blank=True)
     stopped_at = models.DateTimeField(null=True, blank=True)
     operator_at = models.DateTimeField(null=True, blank=True)
     human_at = models.DateTimeField(null=True, blank=True)

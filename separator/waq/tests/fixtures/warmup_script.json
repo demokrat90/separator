@@ -163,10 +163,6 @@
    "text": "TEST NOTREADY",
    "buttons": [
     {
-     "title": "Monthly updates",
-     "go": "@updates"
-    },
-    {
      "title": "Choose call time",
      "go": "@call"
     },
@@ -175,10 +171,6 @@
      "go": "@stop"
     }
    ]
-  },
-  "updates_done": {
-   "text": "TEST UPDATES_DONE",
-   "buttons": []
   },
   "stop_done": {
    "text": "TEST STOP_DONE",
@@ -268,10 +260,6 @@
      "go": "guide"
     },
     {
-     "title": "Monthly updates",
-     "go": "@updates"
-    },
-    {
      "title": "No more messages",
      "go": "@stop"
     }
@@ -283,10 +271,6 @@
     {
      "title": "Choose call time",
      "go": "@call"
-    },
-    {
-     "title": "Monthly updates",
-     "go": "@updates"
     },
     {
      "title": "No more messages",

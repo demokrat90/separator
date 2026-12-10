@@ -138,7 +138,7 @@ def _slim_form(message, reply):
 
 def dialogue_for(customer, quoted_id=None):
     """The warmup dialogue an unmatched message of `customer` belongs to, or
-    None: active / quiet, younger than its flow's warmup_dialogue_days, flow
+    None: active, younger than its flow's warmup_dialogue_days, flow
     warmup on; the one whose message was quoted, else the latest. A plain
     indexed SELECT (no lock); the journal is read only to pick among several."""
     from .models import WaqDialogue, WaqMessage

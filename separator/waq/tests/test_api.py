@@ -411,3 +411,120 @@ def test_overlong_campaign_id_is_never_cut_to_an_existing_flow_key(client, queue
     assert response.json() == {"status": "blocked", "reason": "unknown_campaign"}
     assert WaqLead.objects.get().flow is None
     assert queued == []
+
+
+# ------------------------------------------------- flow: WhatsApp channel only
+
+
+@pytest.mark.parametrize("channel", ["Email", "Telegram", "email", "phone", "Viber"])
+def test_whatsapp_only_flow_blocks_another_channel_and_never_queues(
+    client, queued, django_capture_on_commit_callbacks, channel
+):
+    flow = _flow(whatsapp_channel_only=True)
+    with django_capture_on_commit_callbacks(execute=True):
+        response = post(client, body={**BODY, "campaign_id": CAMPAIGN, "preferred_channel": channel})
+    assert response.status_code == 202
+    assert response.json() == {"status": "blocked", "reason": "channel_not_whatsapp"}
+    lead = WaqLead.objects.get()
+    assert lead.state == WaqLead.STATE_BLOCKED
+    assert lead.block_reason == "channel_not_whatsapp"
+    assert lead.flow == flow
+    assert lead.preferred_channel == channel
+    assert queued == []
+
+
+@pytest.mark.parametrize("channel", ["WhatsApp", "whatsapp", " WhatsApp ", "WHATSAPP"])
+def test_whatsapp_only_flow_takes_a_whatsapp_lead(client, queued, django_capture_on_commit_callbacks, channel):
+    _flow(whatsapp_channel_only=True)
+    with django_capture_on_commit_callbacks(execute=True):
+        response = post(client, body={**BODY, "campaign_id": CAMPAIGN, "preferred_channel": channel})
+    assert response.json() == {"status": "queued"}
+    lead = WaqLead.objects.get()
+    assert lead.state == WaqLead.STATE_RECEIVED and lead.block_reason == ""
+    assert queued == [((), {"args": [lead.id], "retry": False})]
+
+
+@pytest.mark.parametrize("absent", ["missing", None, "", "   "])
+def test_whatsapp_only_flow_takes_a_lead_without_a_channel(
+    client, queued, django_capture_on_commit_callbacks, absent
+):
+    _flow(whatsapp_channel_only=True)
+    body = {**BODY, "campaign_id": CAMPAIGN}
+    if absent == "missing":
+        del body["preferred_channel"]
+    else:
+        body["preferred_channel"] = absent
+    with django_capture_on_commit_callbacks(execute=True):
+        response = post(client, body=body)
+    assert response.json() == {"status": "queued"}
+    lead = WaqLead.objects.get()
+    assert lead.preferred_channel is None
+    assert len(queued) == 1
+
+
+def test_flow_without_the_channel_flag_takes_an_email_lead_as_before(
+    client, queued, django_capture_on_commit_callbacks
+):
+    _flow(whatsapp_channel_only=False)
+    with django_capture_on_commit_callbacks(execute=True):
+        response = post(client, body={**BODY, "campaign_id": CAMPAIGN, "preferred_channel": "Email"})
+    assert response.json() == {"status": "queued"}
+    assert WaqLead.objects.get().state == WaqLead.STATE_RECEIVED
+    assert len(queued) == 1
+
+
+def test_channel_flag_is_off_by_default():
+    assert _flow().whatsapp_channel_only is False
+
+
+def test_lead_without_a_flow_ignores_the_channel_as_before(client, queued, django_capture_on_commit_callbacks):
+    _flow(whatsapp_channel_only=True)
+    with django_capture_on_commit_callbacks(execute=True):
+        response = post(client, body={**BODY, "preferred_channel": "Telegram"})
+    assert response.json() == {"status": "queued"}
+    lead = WaqLead.objects.get()
+    assert lead.flow is None and lead.state == WaqLead.STATE_RECEIVED
+    assert len(queued) == 1
+
+
+def test_channel_is_checked_before_the_flow_switch(client, queued, django_capture_on_commit_callbacks):
+    _flow(whatsapp_channel_only=True, enabled=False)
+    with django_capture_on_commit_callbacks(execute=True):
+        response = post(client, body={**BODY, "campaign_id": CAMPAIGN, "preferred_channel": "Email"})
+    assert response.json() == {"status": "blocked", "reason": "channel_not_whatsapp"}
+    assert WaqLead.objects.get().block_reason == "channel_not_whatsapp"
+    assert queued == []
+
+
+def test_wa_not_allowed_still_wins_over_the_channel(client, queued):
+    _flow(whatsapp_channel_only=True)
+    body = {
+        **BODY,
+        "campaign_id": CAMPAIGN,
+        "preferred_channel": "Email",
+        "wa_allowed": False,
+        "wa_reason": "prefers_email",
+    }
+    response = post(client, body=body)
+    assert response.json() == {"status": "blocked", "reason": "prefers_email"}
+    assert queued == []
+
+
+def test_channel_blocked_lead_is_never_sent_by_the_gate(client, queued, django_capture_on_commit_callbacks):
+    from separator.waq import gate
+
+    _flow(whatsapp_channel_only=True)
+    with django_capture_on_commit_callbacks(execute=True):
+        post(client, body={**BODY, "campaign_id": CAMPAIGN, "preferred_channel": "Telegram"})
+    lead = WaqLead.objects.get()
+    result = gate._gate(lead.id, gate.KIND_CONFIRMATION)
+    assert result.status == "skipped"
+    lead.refresh_from_db()
+    assert lead.state == WaqLead.STATE_BLOCKED and lead.block_reason == "channel_not_whatsapp"
+    assert lead.confirmation_attempted_at is None
+
+
+def test_channel_reason_has_a_trace_text():
+    from separator.waq import trace
+
+    assert trace.reason_text("channel_not_whatsapp") == "клиент выбрал не WhatsApp"

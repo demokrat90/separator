@@ -30,7 +30,6 @@ WHEN_MAX = 40
 
 ACTION_ANSWER = "answer"
 ACTION_CALL = "call"
-ACTION_UPDATES = "updates"
 ACTION_STOP = "stop"
 ACTION_HUMAN = "human"  # the customer explicitly asks for a person
 ACTION_BOT = "bot"  # the customer asks whether this is a bot / AI / a person
@@ -39,7 +38,6 @@ ACTION_UNSURE = "unsure"  # the facts do not answer it: a person will
 ACTIONS = [
     ACTION_ANSWER,
     ACTION_CALL,
-    ACTION_UPDATES,
     ACTION_STOP,
     ACTION_HUMAN,
     ACTION_BOT,
@@ -70,8 +68,8 @@ Actions:
 buying remotely, a site visit or anything a sales manager must handle.
 - book: they propose a specific day and/or time for a call. Put their words, short, in \
 "when" (max 40 characters, e.g. "Thursday 3pm").
-- updates: they want only occasional updates / news later.
-- stop: they ask not to be contacted again.
+- stop: only an explicit request not to be contacted again. "Not ready yet", "later", \
+"send news later" is NOT stop: use unsure.
 - human: they explicitly ask for a person / manager / agent to reply in this chat.
 - bot: they ask whether they are talking to a bot, an AI or a real person.
 - unsure: the FACTS do not answer the question, or you are not sure. Never guess.
