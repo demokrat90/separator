@@ -914,13 +914,20 @@ def process(dialogue_id, message, journaled=False):
     return _dispatch(dialogue, lead, message)
 
 
+TYPED_BUTTON_PREFIXES = (scenario.GO_PREFIX, scenario.PDF_PREFIX, scenario.BOOK_PREFIX)
+
+
 def match_button(last_buttons, text):
+    """The id of a remembered button whose title is the typed text (case and
+    outer spaces aside, newest first): node buttons, and the two card buttons
+    of a one-home message (a carousel's are not remembered: several cards
+    share a title)."""
     lowered = (text or "").strip().lower()
     if not lowered:
         return None
     for button in last_buttons or []:
         if str(button.get("title") or "").strip().lower() == lowered and str(button.get("id", "")).startswith(
-            scenario.GO_PREFIX
+            TYPED_BUTTON_PREFIXES
         ):
             return button["id"]
     return None
@@ -1002,12 +1009,8 @@ def _dispatch(dialogue, lead, message):
         _comment(lead, COMMENT_NO_AFTER_QUAL)
         notify.notify(lead, notify.KIND_WARMUP, f"{COMMENT_NO_AFTER_QUAL} · {(lead.project or '').strip() or '—'}")
         return "no after qualification"
-    if payload.startswith(scenario.GO_PREFIX):
-        return go(dialogue.id, payload, fallback_title=text)
-    if payload.startswith(scenario.PDF_PREFIX):
-        return plan(dialogue.id, payload[len(scenario.PDF_PREFIX):])
-    if payload.startswith(scenario.BOOK_PREFIX):
-        return book_card(dialogue.id, payload[len(scenario.BOOK_PREFIX):])
+    if payload.startswith(TYPED_BUTTON_PREFIXES):
+        return tap(dialogue.id, payload, text)
     if mtype in MEDIA_TYPES:
         _comment(lead, COMMENT_MEDIA)
         notify.notify(lead, notify.KIND_UNCLEAR, f"{COMMENT_MEDIA} · {(lead.project or '').strip() or '—'}")
@@ -1019,13 +1022,23 @@ def _dispatch(dialogue, lead, message):
     if kind == TYPED_STOP:
         return action(dialogue.id, scenario.ACTION_STOP)
     if kind == TYPED_BUTTON:
-        return go(dialogue.id, value, fallback_title=text)
+        return tap(dialogue.id, value, text)
     if kind == TYPED_SLOT:
         _event(lead, WaqEvent.KIND_WARMUP, step="slot typed", node=dialogue.last_node)
         return booking_slot(dialogue.id, value, said=text)
     if slot_wanted:
         _event(lead, WaqEvent.KIND_WARMUP, step="typed after the call node: not a day or time")
     return free_text(dialogue.id, text)
+
+
+def tap(dialogue_id, button_id, title=""):
+    """A button, tapped or its title typed: a node button (go), a card's plan
+    or a card's call."""
+    if button_id.startswith(scenario.PDF_PREFIX):
+        return plan(dialogue_id, button_id[len(scenario.PDF_PREFIX):])
+    if button_id.startswith(scenario.BOOK_PREFIX):
+        return book_card(dialogue_id, button_id[len(scenario.BOOK_PREFIX):])
+    return go(dialogue_id, button_id, fallback_title=title)
 
 
 def go(dialogue_id, button_id, fallback_title=""):

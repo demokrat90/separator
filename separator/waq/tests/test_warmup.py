@@ -4,6 +4,7 @@ Bitrix, Telegram and Anthropic call is a fake."""
 
 import copy
 import json
+import os
 from datetime import timedelta
 from pathlib import Path
 
@@ -1971,3 +1972,66 @@ def test_holding_notifies_a_person_at_once_without_a_tap(w):
     assert body_of(last(w.bot)) == node_text(w.flow, "holding")
     assert [t for _, kind, t in w.notified if kind == notify.KIND_QUESTION][0].endswith("Is there a school nearby?")
     assert state(dialogue) == WaqDialogue.STATE_ACTIVE
+
+
+# --------------------------------------- 10.12: texts v2, titles typed as text
+
+
+def test_typed_card_button_of_a_one_home_message_is_the_tap(w):
+    """"Home details" / "Book a call" typed after a one-home message do what
+    the tap does (the carousel's are not remembered: several cards share a title)."""
+    w.flow.warmup_script["carousel"]["button_pdf_by_resort"] = {"jebel-sifah": "Home details"}
+    w.flow.save()
+    tapped = dialogue_for(w.flow, dict(SIFAH_VILLA))  # Sifah "Villa": Raya only, one message
+    typed = dialogue_for(w.flow, dict(SIFAH_VILLA), phone=CUSTOMER_2)
+    for dialogue in (tapped, typed):
+        warmup.start(dialogue.id)
+    assert [b["reply"]["title"] for b in last(w.bot)["interactive"]["action"]["buttons"]] == [
+        "Home details", "Book a call",
+    ]
+    warmup.process(tapped.id, interactive_tap("waq:pdf:sifah-raya", "Home details", "wamid.T1"))
+    after_tap = body_of(last(w.bot))
+    warmup.process(typed.id, text_message("  home DETAILS ", "wamid.T2"))
+    assert body_of(last(w.bot)) == after_tap
+    for dialogue in (tapped, typed):
+        dialogue.refresh_from_db()
+        assert dialogue.last_node in ("plan", "plan_missing")
+    assert warmup.process(typed.id, text_message("Book a call", "wamid.T3")) == "sent"
+    typed.refresh_from_db()
+    assert typed.book_card_id == "sifah-raya"
+
+
+def test_typed_card_title_after_a_carousel_is_not_a_tap(w):
+    dialogue = dialogue_for(w.flow)  # Salalah villas: a carousel
+    warmup.start(dialogue.id)
+    assert last(w.bot)["interactive"]["type"] == "carousel"
+    title = scenario.carousel(w.flow.warmup_script)["button_pdf"]
+    assert warmup.process(dialogue.id, text_message(title, "wamid.C1")) == "holding (sent)"
+
+
+@pytest.mark.skipif(not os.environ.get("WAQ_WARMUP_REAL_DIR"), reason="WAQ_WARMUP_REAL_DIR is not set")
+def test_real_script_titles_typed_as_text_are_taps():
+    """Every button title of the real script (v2: "Renting it out", "Compare
+    the resorts", Sifah's "Home details"), typed, is read as its button."""
+    real = Path(os.environ["WAQ_WARMUP_REAL_DIR"])
+    script = json.loads((real / "warmup-script.json").read_text(encoding="utf-8"))
+    stock = json.loads((real / "homes-2026-12-07.json").read_text(encoding="utf-8"))
+    assert scenario.validate(script) == []
+    assert [title for _go, title in scenario.topics(script)] == [
+        "Renting it out", "Payment & buying", "Compare the resorts",
+    ]
+    assert [b["title"] for b in scenario.nodes(script)["holding"]["buttons"]] == ["Choose call time"]
+    checked = 0
+    for node_id, node in scenario.nodes(script).items():
+        buttons = warmup._reply_buttons(node_id, node, None, script)
+        for button in buttons:
+            assert len(button["title"]) <= scenario.BUTTON_TITLE_MAX
+            assert warmup.match_button(buttons, f" {button['title'].upper()} ") == button["id"], (node_id, button)
+            checked += 1
+    assert checked >= 20
+    carousel = scenario.carousel(script)
+    for card_id, pdf_title in (("sifah-raya", "Home details"), ("salalah-06", "Floor plan & specs")):
+        buttons = warmup._card_buttons(carousel, homes.find_card(stock, card_id))
+        assert [b["title"] for b in buttons] == [pdf_title, "Book a call"]
+        for button in buttons:
+            assert warmup.match_button(buttons, button["title"].lower()) == button["id"]
