@@ -8,10 +8,11 @@ With it the bot keeps talking inside the WhatsApp 24 h window:
   buttons    nodes of the script (scenario.py) and the actions @call, @slot,
              @asap, @stop, @other_coast, @human; card buttons "PDF & floor
              plan" (plan image / document) and "Book a call" (form);
-  call       any call button (@call, a card's "Book a call") hands the deal
-             to the manager at once (stage, responsible, comment, people),
-             once per dialogue; then the call node asks when suits (its
-             buttons by the customer's local hour: day_buttons). The answer
+  call       any call button (@call, a card's "Book a call"): the call node
+             asks when suits (its buttons by the customer's local hour:
+             day_buttons), then the deal goes to the manager (stage,
+             responsible, comment, people, the call note), once per
+             dialogue, whether or not the answer could be sent. The answer
              (a time button, @asap, a typed day and time) books: the second
              comment and notification, the answer node, the bot is out;
   form       a WhatsApp Flow answer (nfm_reply) books a call: the bot is out;
@@ -1153,16 +1154,21 @@ def _dispatch(dialogue, lead, message):
         return tap(dialogue.id, value, text)
     if kind == TYPED_ASAP:
         _event(lead, WaqEvent.KIND_WARMUP, step="asap typed", node=dialogue.last_node)
-        script = lead.flow.warmup_script if lead.flow_id and isinstance(lead.flow.warmup_script, dict) else {}
-        # An older script without booked_asap: booked_slot, as before.
-        answer = scenario.BOOKED_ASAP if scenario.BOOKED_ASAP in scenario.nodes(script) else None
-        return booking_slot(dialogue.id, value, said=text, answer=answer)
+        return booking_slot(dialogue.id, value, said=text, answer=asap_answer(lead.flow if lead.flow_id else None))
     if kind == TYPED_SLOT:
         _event(lead, WaqEvent.KIND_WARMUP, step="slot typed", node=dialogue.last_node)
         return booking_slot(dialogue.id, value, said=text)
     if slot_wanted:
         _event(lead, WaqEvent.KIND_WARMUP, step="typed after the call node: not a day or time")
     return free_text(dialogue.id, text)
+
+
+def asap_answer(flow):
+    """booked_asap if the flow's script has it, else None (booked_slot by
+    the slot): a script rolled back to one without it still answers an
+    "As soon as possible" tap or a typed "now"."""
+    script = flow.warmup_script if flow is not None and isinstance(flow.warmup_script, dict) else {}
+    return scenario.BOOKED_ASAP if scenario.BOOKED_ASAP in scenario.nodes(script) else None
 
 
 def tap(dialogue_id, button_id, title=""):
@@ -1181,8 +1187,9 @@ def go(dialogue_id, button_id, fallback_title=""):
     if target.startswith(scenario.ACTION_SLOT + ":") or target == scenario.ACTION_SLOT:
         return booking_slot(dialogue_id, _slot_title(dialogue_id, button_id, fallback_title))
     if target == scenario.ACTION_ASAP:
+        dialogue = WaqDialogue.objects.select_related("flow").get(pk=dialogue_id)
         return booking_slot(
-            dialogue_id, _slot_title(dialogue_id, button_id, fallback_title), answer=scenario.BOOKED_ASAP
+            dialogue_id, _slot_title(dialogue_id, button_id, fallback_title), answer=asap_answer(dialogue.flow)
         )
     if target.startswith("@"):
         return action(dialogue_id, target)
@@ -1377,26 +1384,29 @@ def plan(dialogue_id, card_id):
 
 def request_call(dialogue_id):
     """A call button (@call, the model's "call", an @slot without a title):
-    the deal goes to the manager now (hand_over), then the `call` node (form
-    or its fallback) asks when suits."""
+    the `call` node (form or its fallback) asks when suits, then the deal
+    goes to the manager (hand_over) - after the answer, so slow Bitrix or
+    Telegram calls never delay it, and whatever happened to the send."""
+    status = send_node(dialogue_id, "call").status
     hand_over(dialogue_id)
-    return send_node(dialogue_id, "call").status
+    return status
 
 
 def book_card(dialogue_id, card_id):
-    """Book a call on a card: the card is kept for the booking, the deal goes
-    to the manager now (hand_over), then the `card_call` node (form or its
-    fallback) with {home_label}."""
+    """Book a call on a card: the card is kept for the booking, the
+    `card_call` node (form or its fallback) with {home_label}, then the deal
+    goes to the manager (hand_over, as in request_call)."""
     card = _card(dialogue_id, card_id)
     if card is None:
         return request_call(dialogue_id)
     WaqDialogue.objects.filter(pk=dialogue_id).update(book_card_id=card.card_id[:128])
-    hand_over(dialogue_id)
 
     def build(ctx):
         return node_message(ctx, "card_call", _card_values(ctx, card))
 
-    return dialogue_send(dialogue_id, build).status
+    status = dialogue_send(dialogue_id, build).status
+    hand_over(dialogue_id)
+    return status
 
 
 # --------------------------------------------------------------------- booking

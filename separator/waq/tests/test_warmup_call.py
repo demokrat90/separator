@@ -646,3 +646,91 @@ def test_real_script_has_the_call_note():
     script = json.loads((real / "warmup-script.json").read_text(encoding="utf-8"))
     assert scenario.note(script, "call_requested")
     assert scenario.note(script, "booked")
+
+
+# ------------------------------------- review fixes on 625ffbc (reasoner-opus)
+
+
+def test_asap_tap_on_a_script_without_booked_asap_answers_booked_slot(v4):
+    """The script rolled back (no booked_asap), the code not: a tap on a v4
+    message's "As soon as possible" still gets an answer."""
+    w = v4
+    dialogue = dialogue_for(w.flow)
+    warmup.process(dialogue.id, tap("waq:go:@call", "Choose call time", "wamid.A"))
+    del w.flow.warmup_script["nodes"]["booked_asap"]
+    for node_id in ("call_fallback", "card_call_fallback"):  # v3: no @asap button, so still valid
+        node = w.flow.warmup_script["nodes"][node_id]
+        node["buttons"] = node["buttons"][1:]
+        node["day_buttons"]["buttons"] = node["day_buttons"]["buttons"][1:]
+    assert scenario.validate(w.flow.warmup_script) == []
+    w.flow.save()
+    assert warmup.process(dialogue.id, tap("waq:go:@asap", "As soon as possible", "wamid.B")) == "booked (sent)"
+    assert body_of(last(w.bot)) == render(w, "booked_slot", SALALAH_VILLA, slot="As soon as possible")
+    assert not WaqEvent.objects.filter(kind=WaqEvent.KIND_MISCONFIGURED).exists()
+
+
+def test_asap_tap_on_the_v3_fixture_answers_booked_slot(w):
+    dialogue = dialogue_for(w.flow)
+    assert "booked_asap" not in scenario.nodes(w.flow.warmup_script)
+    assert warmup.process(dialogue.id, tap("waq:go:@asap", "As soon as possible", "wamid.B")) == "booked (sent)"
+    assert body_of(last(w.bot)) == render(w, "booked_slot", SALALAH_VILLA, slot="As soon as possible")
+
+
+@pytest.mark.parametrize("how", ["call", "card"])
+def test_the_answer_goes_before_the_hand_over(v4, monkeypatch, how):
+    """Bitrix and Telegram (up to 30 s each) never delay the customer's answer."""
+    w = v4
+    seen = []
+    real = warmup.hand_over
+
+    def spy(dialogue_id):
+        seen.append(len(payloads(w.bot)))
+        return real(dialogue_id)
+
+    monkeypatch.setattr(warmup, "hand_over", spy)
+    dialogue = dialogue_for(w.flow)
+    button = "waq:go:@call" if how == "call" else "waq:book:salalah-06~1"
+    warmup.process(dialogue.id, tap(button, "x", "wamid.A"))
+    assert seen == [1]  # the call node was already sent when the hand-over began
+    assert len(deal_updates(w)) == 1 and len(booked_notes(w)) == 1
+
+
+@pytest.mark.parametrize("how", ["call", "card"])
+def test_a_failed_answer_still_hands_the_deal_over(v4, how):
+    w = v4
+    w.bot.graph.error = "boom"
+    dialogue = dialogue_for(w.flow)
+    button = "waq:go:@call" if how == "call" else "waq:book:salalah-06~1"
+    assert warmup.process(dialogue.id, tap(button, "x", "wamid.A")) == warmup.FAILED
+    assert len(deal_updates(w)) == 1 and len(booked_notes(w)) == 1
+    assert open_line(w).count("TEST NOTE call_requested") == 1
+    dialogue.refresh_from_db()
+    assert dialogue.booking.get("requested_at") and dialogue.state == WaqDialogue.STATE_ACTIVE
+
+
+def test_a_misconfigured_answer_still_hands_the_deal_over(v4):
+    w = v4
+    w.flow.warmup_script["nodes"]["call_fallback"]["text"] = "TEST {usd_nope}"
+    w.flow.save()
+    dialogue = dialogue_for(w.flow)
+    assert warmup.process(dialogue.id, tap("waq:go:@call", "x", "wamid.A")) == warmup.MISCONFIGURED
+    assert len(deal_updates(w)) == 1
+
+
+def test_a_time_tapped_before_the_hand_over_ran_hands_over_once(v4, monkeypatch):
+    """The time arrives while the call tap's hand-over has not run yet (it
+    goes after the answer now): the booking hands over, the late hand-over
+    finds the dialogue booked and does nothing."""
+    w = v4
+    at_local(monkeypatch, 12)
+    dialogue = dialogue_for(w.flow)
+    real = warmup.hand_over
+    monkeypatch.setattr(warmup, "hand_over", lambda dialogue_id: "")
+    warmup.process(dialogue.id, tap("waq:go:@call", "x", "wamid.A"))
+    warmup.process(dialogue.id, tap("waq:go:@slot:d1", "Later today", "wamid.B"))
+    assert real(dialogue.id) == ""
+    assert len(deal_updates(w)) == 1
+    assert booked_notes(w) == [
+        f"AI: ЗАПИСЬ НА ЗВОНОК · клиент попросил звонок · время: Later today ({zone_key()})"
+        f" · у клиента сейчас 12:00 ({zone_key()})"
+    ]
