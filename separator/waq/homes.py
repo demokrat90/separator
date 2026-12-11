@@ -175,10 +175,30 @@ def lot_cards(home):
     return [card for card in variant_cards(home) if card.variant is not None]
 
 
+def _homes_in(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
+def homes_count(home):
+    """How many homes the record stands for: the sum of its priced lots'
+    `count` (a lot without one is one home); without lots, the record's
+    available_count; unknown: 1. A lot is a row of the site (one garden and
+    price) and may hold several homes."""
+    variants = home.get("variants") if isinstance(home.get("variants"), list) else []
+    lots = lot_cards(home)
+    if lots:
+        return sum(_homes_in(variants[lot.variant].get("count")) or 1 for lot in lots)
+    return _homes_in(home.get("available_count")) or 1
+
+
 def type_card(home):
-    """One card for a home type with several lots: the record's id (its plan
-    and call buttons work as for any record card), "from" the cheapest lot."""
-    cheapest = _cheapest_first(lot_cards(home))[0]
+    """One card for a home type with several homes: the record's id (its plan
+    and call buttons work as for any record card), "from" the cheapest lot
+    (no lots: the record's own price)."""
+    lots = lot_cards(home)
+    if not lots:
+        return record_card(home)
+    cheapest = _cheapest_first(lots)[0]
     return Card(card_id=home["id"], home=home, usd=cheapest.usd, omr=cheapest.omr, exact=False)
 
 
@@ -269,9 +289,10 @@ def _cards_of(homes, limit, type_cards=False):
     """One card per record (its "from" price), so many lots of one home type
     never crowd out the others; a selection of one record: its lots, cheapest
     first, at most LOTS_MAX - or, with type_cards (the script has
-    single_type_caption) and more than one lot, one "from" card of the type."""
+    single_type_caption) and more than one home (homes_count, not the lot
+    rows), one "from" card of the type."""
     if len(homes) == 1:
-        if type_cards and len(lot_cards(homes[0])) > 1:
+        if type_cards and homes_count(homes[0]) > 1:
             return [type_card(homes[0])]
         return _cheapest_first(variant_cards(homes[0]))[: min(limit, LOTS_MAX)]
     return _per_record(homes)[:limit]
@@ -572,14 +593,14 @@ def garden_range(card, carousel):
 
 
 def type_fields(card, carousel):
-    """The placeholders of single_type_caption: the card's fields, {n} lots,
-    {garden_range}, {usd} / {omr} of the cheapest lot."""
+    """The placeholders of single_type_caption: the card's fields, {n} homes
+    (homes_count), {garden_range}, {usd} / {omr} of the cheapest lot."""
     lots = lot_cards(card.home)
     fields = card_fields(card, carousel)
     if lots:
         cheapest = _cheapest_first(lots)[0]
         fields["usd"], fields["omr"] = _thousands(cheapest.usd), _thousands(cheapest.omr)
-    fields["n"] = str(len(lots))
+    fields["n"] = str(homes_count(card.home))
     fields["garden_range"] = garden_range(card, carousel)
     return fields
 

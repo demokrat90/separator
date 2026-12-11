@@ -313,9 +313,10 @@ def test_a_read_topic_still_yields_to_the_comparison_for_a_home_page_lead(v3):
 
 def test_a_resorts_lead_never_gets_the_other_resort(v3):
     north = dialogue_for(v3.flow, dict(NORTH_LEAD), communities_shown=[NORTH], homes_shown=["salalah-06"])
-    # An old "Compare" button (a dialogue started before v3): no "other coast" offered.
-    warmup.process(north.id, interactive_tap("waq:go:coasts", "Compare two coasts", "wamid.1"))
-    assert ids_of(last(v3.bot)) == ["waq:go:@call", "waq:go:notready"]
+    # The comparison node, if it were ever sent, offers no "other coast".
+    coasts = scenario.entry_nodes(v3.flow.warmup_script, NORTH)["coasts"]
+    buttons = warmup._reply_buttons("coasts", coasts, north, v3.flow.warmup_script, NORTH)
+    assert [b["id"] for b in buttons] == ["waq:go:@call", "waq:go:notready"]
     # An old "other coast" tap: no cards of the other resort, a person is told.
     sent = len(payloads(v3.bot))
     warmup.process(north.id, interactive_tap("waq:go:@other_coast", "Show other coast", "wamid.2"))
@@ -324,6 +325,36 @@ def test_a_resorts_lead_never_gets_the_other_resort(v3):
     assert any(warmup.NOTICE_OTHER_COAST_HIDDEN in text for _, kind, text in v3.notified if kind == notify.KIND_WARMUP)
     north.refresh_from_db()
     assert north.communities_shown == [NORTH]
+
+
+@pytest.mark.parametrize("how", ["tap", "typed"])
+def test_an_old_compare_button_never_sends_the_comparison_to_a_resorts_lead(v3, how):
+    """A dialogue started on v2: its bridge offered "Compare the resorts"
+    (waq:go:coasts) to every lead. For a resort's lead, tapped or typed, it
+    gets holding and a person is told; the comparison is not sent."""
+    for lead, phone in ((NORTH_LEAD, None), (SOUTH_LEAD, CUSTOMER_2)):
+        dialogue = dialogue_for(v3.flow, dict(lead), **({"phone": phone} if phone else {}))
+        WaqDialogue.objects.filter(pk=dialogue.pk).update(
+            last_buttons=[{"id": "waq:go:coasts", "title": "Old compare", "node": "bridge"}]
+        )
+        before = len(v3.notified)
+        message = (
+            interactive_tap("waq:go:coasts", "Old compare", f"wamid.{phone}")
+            if how == "tap"
+            else text_message(" old COMPARE ", f"wamid.{phone}")
+        )
+        assert warmup.process(dialogue.id, message) == warmup.SENT
+        assert body_of(last(v3.bot)) == "TEST HOLDING"
+        assert "TEST COASTS" not in [body_of(p) for p in payloads(v3.bot)]
+        assert any(
+            warmup.NOTICE_OTHER_COAST_HIDDEN in text for _, kind, text in v3.notified[before:] if kind == notify.KIND_WARMUP
+        )
+        dialogue.refresh_from_db()
+        assert dialogue.last_node == "holding" and "coasts" not in (dialogue.seen_nodes or [])
+    # The home page's lead still gets it.
+    home = dialogue_for(v3.flow, dict(HOME_LEAD), phone="+15550100003")
+    warmup.process(home.id, interactive_tap("waq:go:coasts", "Old compare", "wamid.H"))
+    assert body_of(last(v3.bot)) == "TEST COASTS"
 
 
 # -------------------------------------------------- picking: the entry's resort
@@ -393,6 +424,69 @@ def test_one_type_with_several_lots_is_one_from_card():
     assert [c.card_id for c in cards] == ["n-type~0", "n-type~2", "n-type~1"]
 
 
+def lots_of(*rows):
+    """Lots with counts: (label, usd, count or None)."""
+    lots = []
+    for label, usd, count in rows:
+        lot = {"label": label, "usd": usd, "omr": usd // 2}
+        if count is not None:
+            lot["count"] = count
+        lots.append(lot)
+    return lots
+
+
+@pytest.mark.parametrize(
+    "variants, available_count, n",
+    [
+        ([("a", 100000, 1), ("b", 110000, 2), ("c", 120000, 1)], 4, 4),  # a lot row of two homes
+        ([("a", 100000, None), ("b", 110000, None)], None, 2),  # no count: one home a row
+        ([("a", 100000, 2)], 2, 2),  # one row, two homes
+        ([("a", 100000, 1)], 5, 1),  # the priced rows decide, not available_count
+        ([("a", 100000, 0), ("b", 110000, True), ("c", 120000, "3")], None, 3),  # not a count: 1
+        ([("a", 100000, 2), ("b", 0, 5)], None, 2),  # a row without a price is no lot
+        (None, 4, 4),  # no lots: available_count
+        (None, None, 1),  # nothing known: one
+        (None, 0, 1),
+    ],
+)
+def test_homes_count_counts_homes_not_rows(variants, available_count, n):
+    home = record("x", NORTH, "villa", 100000)
+    if variants is not None:
+        home["variants"] = lots_of(*variants)
+    if available_count is not None:
+        home["available_count"] = available_count
+    assert homes.homes_count(home) == n
+
+
+def test_homes_count_of_the_site_stock_is_its_available_count():
+    for home in load("warmup_homes.json")["homes"]:
+        if homes.valid_record(home) and isinstance(home.get("available_count"), int):
+            assert homes.homes_count(home) == home["available_count"], home["id"]
+
+
+def test_one_lot_row_of_two_homes_is_a_type_card(v3):
+    stock = type_stock(lots=[("150 m² garden", 300000)])
+    stock["homes"][0]["variants"][0]["count"] = 2
+    set_stock(v3, stock)
+    dialogue = dialogue_for(v3.flow, dict(NORTH_LEAD))
+    warmup.start(dialogue.id)
+    text = body_of(last(v3.bot))
+    # One garden on every lot: the record's own garden (none here).
+    assert text.startswith("TEST TYPE 2 homes: *Test villa n-type - Project N-TYPE*\n50 m² · Keys in 12 mo")
+    assert ids_of(last(v3.bot)) == ["waq:pdf:n-type", "waq:book:n-type"]
+
+
+def test_a_record_without_lots_but_several_homes_is_a_type_card(v3):
+    stock = type_stock(lots=None)
+    stock["homes"][0]["available_count"] = 3
+    set_stock(v3, stock)
+    dialogue = dialogue_for(v3.flow, dict(NORTH_LEAD))
+    warmup.start(dialogue.id)
+    assert body_of(last(v3.bot)).startswith("TEST TYPE 3 homes:")
+    assert "From $300,000" in body_of(last(v3.bot))
+    assert ids_of(last(v3.bot)) == ["waq:pdf:n-type", "waq:book:n-type"]
+
+
 def test_type_fields_range_count_and_cheapest_lot():
     script = v3_script()
     carousel = scenario.carousel(script)
@@ -400,6 +494,8 @@ def test_type_fields_range_count_and_cheapest_lot():
     card = homes.type_card(stock["homes"][0])
     fields = homes.type_fields(card, carousel)
     assert fields["n"] == "3" and fields["garden_range"] == " + 150-170 m² garden"
+    stock["homes"][0]["variants"][1]["count"] = 2
+    assert homes.type_fields(card, carousel)["n"] == "4"
     assert fields["usd"] == "310,000" and fields["omr"] == "155,000"
     # The same garden on every lot, no labels, or labels not alike: the card's own garden.
     for labels in (("150 m² garden", "150 m² garden"), (None, None), ("150 m² garden", "Corner plot"),

@@ -532,8 +532,9 @@ def single_text(ctx, card, caption_key="caption"):
 
 
 def is_type_card(card):
-    """A record's card (not one lot) whose record has more than one lot."""
-    return card.variant is None and len(homes.lot_cards(card.home)) > 1
+    """A record's card (not one lot) whose record stands for more than one
+    home (homes.homes_count: the lots' counts, else available_count)."""
+    return card.variant is None and homes.homes_count(card.home) > 1
 
 
 def _price_from(carousel, card):
@@ -1120,7 +1121,23 @@ def go(dialogue_id, button_id, fallback_title=""):
         return booking_slot(dialogue_id, _slot_title(dialogue_id, button_id, fallback_title))
     if target.startswith("@"):
         return action(dialogue_id, target)
+    dialogue = WaqDialogue.objects.select_related("flow").get(pk=dialogue_id)
+    lead = _lead(dialogue)
+    entry = entry_of(lead)
+    script = dialogue.flow.warmup_script if dialogue.flow and isinstance(dialogue.flow.warmup_script, dict) else {}
+    if entry and target in scenario.nodes(script) and target not in scenario.reachable_nodes(script, entry):
+        # An old button (e.g. the v2 bridge's comparison of the resorts) to a
+        # node no message offers this entry any more: not sent.
+        return _hidden_for_entry(dialogue_id, lead, target)
     return send_node(dialogue_id, target).status
+
+
+def _hidden_for_entry(dialogue_id, lead, what):
+    """A resort's lead reached the other resort (an old button): holding,
+    and a person is told."""
+    _event(lead, WaqEvent.KIND_WARMUP, step="hidden for the entry", target=what, entry=entry_of(lead))
+    notify.notify(lead, notify.KIND_WARMUP, f"{NOTICE_OTHER_COAST_HIDDEN} · {(lead.project or '').strip() or '—'}")
+    return send_node(dialogue_id, "holding").status
 
 
 def _slot_title(dialogue_id, button_id, fallback_title):
@@ -1207,9 +1224,7 @@ def other_coast(dialogue_id):
     stock = flow.warmup_homes if flow else {}
     if not other_coast_shown(lead.payload):
         # Only from an old button (no node offers it to this lead any more).
-        _event(lead, WaqEvent.KIND_WARMUP, step="other coast hidden", entry=entry_of(lead))
-        notify.notify(lead, notify.KIND_WARMUP, f"{NOTICE_OTHER_COAST_HIDDEN} · {(lead.project or '').strip() or '—'}")
-        return send_node(dialogue_id, "holding").status
+        return _hidden_for_entry(dialogue_id, lead, scenario.ACTION_OTHER_COAST)
     community = homes.other_community(stock, lead.payload, dialogue.communities_shown, dialogue.homes_shown)
     good = []
     if community and not homes.stock_problem(stock, flow.warmup_prices_max_age_days, timezone.localdate()):
