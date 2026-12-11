@@ -12,14 +12,22 @@ Shape (see the spec, addendum A/B/E):
                   "card_body_from", "card_body_exact", "handover_ready",
                   "handover_months", "resort_names", "card_overrides",
                   "button_pdf", "button_call", "max_cards"},
-     "nodes": {"<id>": {"text", "buttons": [{"title", "go"}], "flow_cta", "fallback"}},
+     "nodes": {"<id>": {"text", "buttons": [{"title", "go"}], "flow_cta", "fallback",
+                        "by_entry": {"<community_slug>": {"text", "buttons"}}}},
+     "phrases": {"<name>": "text"},
      "openline_notes": {"start", "booked", "human", "stopped", "operator", "fallback"},
      "form_fields": {"day": "<form key>", "time": "<form key>", "format": "<form key>"},
      "tz_label": "{city} ...",
      "flow_data": {"<form data key>": "text with {tz} {min_date} {max_date}" | list | number}}
 
 Keys starting with "_" are comments; a node with "_draft": true is treated as
-absent. Validation runs when the flow is saved (WaqFlow.clean) AND right before
+absent.
+
+The entry of a lead is the page its quiz was on: lead.payload community_slug
+(a resort's page), '' for the home page. A node's by_entry holds the text and
+/ or the buttons for an entry (a missing key: the node's own); each variant is
+validated as a node. phrases: the script's own placeholders for the node texts
+(e.g. who calls), kept in the script, not in the code. Validation runs when the flow is saved (WaqFlow.clean) AND right before
 every send (the script may have been changed from a shell).
 """
 
@@ -91,6 +99,9 @@ CAROUSEL_PLACEHOLDERS = {
     "other_coast_caption": frozenset({"other_resort"}),
     "single_caption": frozenset(CARD_FIELDS + ("price_from",)),
     "single_closest_caption": frozenset(CARD_FIELDS + ("price_from",)),
+    # One home type with several lots, as one "from" card: {n} lots, the
+    # lots' {garden_range}, {usd} / {omr} of the cheapest lot.
+    "single_type_caption": frozenset(CARD_FIELDS + ("price_from", "n", "garden_range")),
     "card_body_from": frozenset(CARD_FIELDS),
     "card_body_exact": frozenset(CARD_FIELDS),
     "handover_ready": frozenset(),
@@ -110,7 +121,12 @@ TOP_LEVEL_KEYS = (
     "form_fields",
     "tz_label",
     "flow_data",
+    "phrases",
 )
+ENTRY_KEY = "by_entry"
+ENTRY_FIELDS = ("text", "buttons")
+ENTRY_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+PHRASE_MAX = 200
 FLOW_DATA_PLACEHOLDERS = frozenset({"tz", "min_date", "max_date"})
 
 DEFAULT_BRIDGE_DELAY = 7
@@ -141,6 +157,45 @@ def nodes(script):
         for key, value in raw.items()
         if not is_comment(key) and isinstance(value, dict) and not value.get("_draft")
     }
+
+
+def entry(payload):
+    """The lead's entry: the community_slug of its quiz ('' = the home page)."""
+    value = payload.get("community_slug") if isinstance(payload, dict) else ""
+    return value.strip() if isinstance(value, str) else ""
+
+
+def resolve(node, entry_slug=""):
+    """The node as the lead of this entry gets it: its by_entry variant's text
+    and buttons over its own (by_entry itself left out)."""
+    if not isinstance(node, dict):
+        return node
+    resolved = {key: value for key, value in node.items() if key != ENTRY_KEY}
+    variants = node.get(ENTRY_KEY)
+    variant = variants.get(entry_slug) if entry_slug and isinstance(variants, dict) else None
+    if isinstance(variant, dict):
+        resolved.update({key: variant[key] for key in ENTRY_FIELDS if key in variant})
+    return resolved
+
+
+def entry_nodes(script, entry_slug=""):
+    """nodes() as the lead of this entry gets them (resolve)."""
+    return {node_id: resolve(node, entry_slug) for node_id, node in nodes(script).items()}
+
+
+def phrases(script):
+    """The script's own placeholders ({manager_salalah} ...): name -> text."""
+    value = (script or {}).get("phrases") if isinstance(script, dict) else None
+    if not isinstance(value, dict):
+        return {}
+    return {key: text for key, text in value.items() if not is_comment(key) and isinstance(text, str)}
+
+
+def type_caption(script):
+    """The script has single_type_caption: one home type with several lots
+    goes as one "from" card (homes.pick_with_match type_cards)."""
+    value = carousel(script).get("single_type_caption")
+    return isinstance(value, str) and bool(value.strip())
 
 
 def carousel(script):
@@ -202,16 +257,39 @@ def slot_ask_nodes(script):
     return found
 
 
-def topics(script):
-    """The topics of the dialogue: the bridge's buttons going to a node, in
-    their order, as (node, title)."""
-    bridge = nodes(script).get("bridge") or {}
+def topics(script, entry_slug=""):
+    """The topics of the dialogue: the bridge's buttons (for this entry) going
+    to a node, in their order, as (node, title)."""
     all_nodes = nodes(script)
+    bridge = resolve(all_nodes.get("bridge") or {}, entry_slug)
     return [
         (button["go"], button["title"])
         for button in bridge.get("buttons") or []
         if isinstance(button, dict) and isinstance(button.get("go"), str) and button["go"] in all_nodes
     ]
+
+
+# Nodes the code itself sends by id (not only through a button).
+SENT_BY_CODE = REQUIRED_NODES + ("plan_missing", "notready", BOOKED_SLOT_LONG, BOOKED_SLOT_OWN_TZ)
+
+
+def reachable_nodes(script, entry_slug=""):
+    """The nodes a lead of this entry can get: those the code sends by id, the
+    fallbacks of the form nodes, then every node a button of a reachable node
+    (as resolved for the entry) leads to. E.g. a node only the home page's
+    bridge leads to is not reachable for a resort's entry."""
+    all_nodes = entry_nodes(script, entry_slug)
+    todo = [node_id for node_id in SENT_BY_CODE if node_id in all_nodes]
+    found = set()
+    while todo:
+        node_id = todo.pop()
+        if node_id in found:
+            continue
+        found.add(node_id)
+        node = all_nodes[node_id]
+        targets = [node.get("fallback")] + [b.get("go") for b in node.get("buttons") or [] if isinstance(b, dict)]
+        todo.extend(t for t in targets if isinstance(t, str) and t in all_nodes and t not in found)
+    return found
 
 
 def go_button_id(go, index):
@@ -270,6 +348,11 @@ def _validate_carousel(errors, value):
             errors, "carousel.single_closest_caption", value["single_closest_caption"], BODY_MAX,
             CAROUSEL_PLACEHOLDERS["single_closest_caption"],
         )
+    if "single_type_caption" in value:
+        _check_text(
+            errors, "carousel.single_type_caption", value["single_type_caption"], BODY_MAX,
+            CAROUSEL_PLACEHOLDERS["single_type_caption"],
+        )
     if "home_label" in value:
         _check_text(errors, "carousel.home_label", value["home_label"], 200, CAROUSEL_PLACEHOLDERS["home_label"])
     if "price_from_word" in value:
@@ -309,12 +392,10 @@ def _validate_carousel(errors, value):
                     errors.append(f"carousel.card_overrides.{home_id}.{field}: must be a text")
 
 
-def _validate_node(errors, node_id, node, all_nodes):
-    where = f"nodes.{node_id}"
+def _validate_node(errors, node_id, node, all_nodes, allowed=NODE_PLACEHOLDERS, where=None):
+    where = where or f"nodes.{node_id}"
     text = node.get("text", "")
-    _check_text(
-        errors, f"{where}.text", text, BODY_MAX, NODE_PLACEHOLDERS, required=node_id not in EMPTY_TEXT_ALLOWED, stock=True
-    )
+    _check_text(errors, f"{where}.text", text, BODY_MAX, allowed, required=node_id not in EMPTY_TEXT_ALLOWED, stock=True)
     buttons = node.get("buttons", [])
     if buttons is None:
         buttons = []
@@ -357,6 +438,47 @@ def _validate_node(errors, node_id, node, all_nodes):
         errors.append(f"{where}.fallback: only for a node with flow_cta")
 
 
+def _validate_entries(errors, node_id, node, all_nodes, allowed):
+    """by_entry: each variant, put over the node, passes the node's checks."""
+    if ENTRY_KEY not in node:
+        return
+    variants = node[ENTRY_KEY]
+    where = f"nodes.{node_id}.{ENTRY_KEY}"
+    if not isinstance(variants, dict):
+        errors.append(f"{where}: must map a community_slug to {{text, buttons}}")
+        return
+    for slug, variant in variants.items():
+        if is_comment(slug):
+            continue
+        if not isinstance(slug, str) or not ENTRY_RE.match(slug):
+            errors.append(f"{where}.{slug}: not a community_slug")
+            continue
+        if not isinstance(variant, dict):
+            errors.append(f"{where}.{slug}: must be an object")
+            continue
+        unknown = [key for key in variant if not is_comment(key) and key not in ENTRY_FIELDS]
+        if unknown:
+            errors.append(f"{where}.{slug}: only {', '.join(ENTRY_FIELDS)} may differ, not {', '.join(unknown)}")
+        _validate_node(errors, node_id, resolve(node, slug), all_nodes, allowed, where=f"{where}.{slug}")
+
+
+def _validate_phrases(errors, value):
+    if not isinstance(value, dict):
+        errors.append("phrases: must map a placeholder name to a text")
+        return
+    for name, text in value.items():
+        if is_comment(name):
+            continue
+        if not PLACEHOLDER_RE.fullmatch("{" + str(name) + "}") or STOCK_PLACEHOLDER_RE.match(name):
+            errors.append(f"phrases.{name}: not a usable placeholder name")
+        elif name in NODE_PLACEHOLDERS:
+            errors.append(f"phrases.{name}: taken by a built-in placeholder")
+        if not isinstance(text, str) or not text.strip():
+            errors.append(f"phrases.{name}: must be a non-empty text")
+        elif len(text) > PHRASE_MAX or placeholders(text):
+            errors.append(f"phrases.{name}: at most {PHRASE_MAX} chars, no placeholders")
+
+
 def validate(script):
     """All problems of the script as a list of short English lines ([] = valid)."""
     errors = []
@@ -372,13 +494,18 @@ def validate(script):
     if not isinstance(script.get("nodes"), dict):
         errors.append("nodes: missing or not an object")
     all_nodes = nodes(script)
+    allowed = NODE_PLACEHOLDERS
+    if "phrases" in script:
+        _validate_phrases(errors, script["phrases"])
+        allowed = NODE_PLACEHOLDERS | set(phrases(script))
     for node_id in REQUIRED_NODES:
         if node_id not in all_nodes:
             errors.append(f"nodes.{node_id}: missing (required)")
     for node_id, node in all_nodes.items():
         if len(node_id) > NODE_ID_MAX:
             errors.append(f"nodes.{node_id[:20]}...: node id longer than {NODE_ID_MAX} chars")
-        _validate_node(errors, node_id, node, all_nodes)
+        _validate_node(errors, node_id, resolve(node), all_nodes, allowed)
+        _validate_entries(errors, node_id, node, all_nodes, allowed)
     raw_notes = script.get("openline_notes", {})
     if not isinstance(raw_notes, dict):
         errors.append("openline_notes: must be an object")

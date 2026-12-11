@@ -44,7 +44,7 @@ def _describe_script(old, new):
         lines.append(f"  nodes removed: {', '.join(removed)}")
     if changed:
         lines.append(f"  nodes changed: {', '.join(changed)}")
-    for key in ("carousel", "openline_notes", "bridge_delay_seconds", "form_fields", "tz_label"):
+    for key in ("carousel", "openline_notes", "bridge_delay_seconds", "form_fields", "tz_label", "phrases"):
         if (old or {}).get(key) != (new or {}).get(key):
             lines.append(f"  {key} changed")
     return lines or ["  (no change)"]

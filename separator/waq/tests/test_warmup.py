@@ -23,6 +23,8 @@ pytestmark = pytest.mark.django_db
 FIXTURES = Path(__file__).parent / "fixtures"
 SALALAH_VILLA = {"community_slug": "hawana-salalah", "property_type": "Villa", "request": "", "house_name": ""}
 SIFAH_VILLA = {"community_slug": "jebel-sifah", "property_type": "Villa", "request": "", "house_name": ""}
+# A lead from the home page (no resort's page): the only one offered the other resort.
+HOME_VILLA = {"community_slug": "", "property_type": "Villa", "request": "", "house_name": ""}
 
 
 def load(name):
@@ -561,7 +563,9 @@ def test_stop_with_an_empty_node_text_uses_reply_stop(w):
 
 
 def test_other_coast_sends_the_other_resort(w):
-    dialogue = dialogue_for(w.flow, homes_shown=["salalah-10~0"], communities_shown=["hawana-salalah"])
+    dialogue = dialogue_for(
+        w.flow, dict(HOME_VILLA), homes_shown=["salalah-10~0"], communities_shown=["hawana-salalah"]
+    )
     warmup.process(dialogue.id, tap("waq:go:@other_coast"))
     interactive = last(w.bot)["interactive"]
     assert interactive["type"] == "carousel"
@@ -579,7 +583,7 @@ def test_other_coast_without_homes_holds_and_notifies(w):
             home["available"] = False
     w.flow.warmup_homes = stock
     w.flow.save()
-    dialogue = dialogue_for(w.flow)
+    dialogue = dialogue_for(w.flow, dict(HOME_VILLA), communities_shown=["hawana-salalah"])
     warmup.process(dialogue.id, tap("waq:go:@other_coast"))
     assert body_of(last(w.bot)) == node_text(w.flow, "holding")
     assert any(warmup.NOTICE_NO_OTHER_COAST in text for _, _k, text in w.notified)
@@ -1935,8 +1939,9 @@ def test_one_closest_home_never_says_it_matches(w):
 
 def test_one_home_of_the_other_coast_uses_the_other_coast_caption(w):
     only_available(w, {"salalah-06", "salalah-08", "salalah-09", "sifah-raya"})
-    dialogue = dialogue_for(w.flow)  # Salalah villas shown
-    warmup.start(dialogue.id)
+    dialogue = dialogue_for(  # a home page lead shown the Salalah villas
+        w.flow, dict(HOME_VILLA), homes_shown=["salalah-06", "salalah-08"], communities_shown=["hawana-salalah"]
+    )
     warmup.process(dialogue.id, tap("waq:go:@other_coast", "Show other coast", "wamid.O"))
     text = body_of(last(w.bot))
     assert text.startswith("TEST OTHER: homes at *Jebel Sifah*.\n\nSingle-storey villa on golf or park · Raya")
@@ -1992,8 +1997,7 @@ def test_show_other_coast_is_not_offered_once_both_resorts_were_shown(w):
     warmup.process(dialogue.id, tap("waq:go:coasts", "Compare two coasts", "wamid.1"))
     assert button_ids(last(w.bot)) == ["waq:go:@call", "waq:go:notready"]
     # One resort shown: the button stays.
-    one = dialogue_for(w.flow, phone=CUSTOMER_2)
-    warmup.start(one.id)
+    one = dialogue_for(w.flow, dict(HOME_VILLA), phone=CUSTOMER_2, communities_shown=["hawana-salalah"])
     warmup.process(one.id, tap("waq:go:coasts", "Compare two coasts", "wamid.2"))
     assert button_ids(last(w.bot)) == ["waq:go:@other_coast", "waq:go:@call", "waq:go:notready"]
 
@@ -2127,15 +2131,24 @@ def test_typed_card_title_after_a_carousel_is_not_a_tap(w):
 
 @pytest.mark.skipif(not os.environ.get("WAQ_WARMUP_REAL_DIR"), reason="WAQ_WARMUP_REAL_DIR is not set")
 def test_real_script_titles_typed_as_text_are_taps():
-    """Every button title of the real script (v2: "Renting it out", "Compare
-    the resorts", Sifah's "Home details"), typed, is read as its button."""
+    """Every button title of the real script (v3: "How renting works",
+    "Compare the resorts" on the home page only, "Book a 10-min call" on a
+    resort's page, Sifah's "Home details"), typed, is read as its button."""
     real = Path(os.environ["WAQ_WARMUP_REAL_DIR"])
     script = json.loads((real / "warmup-script.json").read_text(encoding="utf-8"))
     stock = json.loads((real / "homes-2026-12-07.json").read_text(encoding="utf-8"))
     assert scenario.validate(script) == []
+    assert homes.stock_placeholder_problems(script, stock) == []
     assert [title for _go, title in scenario.topics(script)] == [
-        "Renting it out", "Payment & buying", "Compare the resorts",
+        "How renting works", "How payment works", "Compare the resorts",
     ]
+    for entry in homes.COMMUNITIES:
+        assert [title for _go, title in scenario.topics(script, entry)] == ["How renting works", "How payment works"]
+        bridge = scenario.entry_nodes(script, entry)["bridge"]
+        assert [b["go"] for b in bridge["buttons"]] == ["why", "pay", "@call"]
+        assert "coasts" not in scenario.reachable_nodes(script, entry)
+    assert scenario.bridge_delay(script) == 30
+    assert scenario.type_caption(script)
     assert [b["title"] for b in scenario.nodes(script)["holding"]["buttons"]] == ["Choose call time"]
     # No subscription (10.12): no @updates button, no updates_done node.
     real_nodes = scenario.nodes(script)
@@ -2146,13 +2159,14 @@ def test_real_script_titles_typed_as_text_are_taps():
     assert "guide" not in real_nodes
     assert not any(b.get("go") == "guide" for node in real_nodes.values() for b in node.get("buttons") or [])
     checked = 0
-    for node_id, node in scenario.nodes(script).items():
-        buttons = warmup._reply_buttons(node_id, node, None, script)
-        for button in buttons:
-            assert len(button["title"]) <= scenario.BUTTON_TITLE_MAX
-            assert warmup.match_button(buttons, f" {button['title'].upper()} ") == button["id"], (node_id, button)
-            checked += 1
-    assert checked >= 20
+    for entry in ("",) + homes.COMMUNITIES:
+        for node_id, node in scenario.entry_nodes(script, entry).items():
+            buttons = warmup._reply_buttons(node_id, node, None, script, entry)
+            for button in buttons:
+                assert len(button["title"]) <= scenario.BUTTON_TITLE_MAX
+                assert warmup.match_button(buttons, f" {button['title'].upper()} ") == button["id"], (node_id, button)
+                checked += 1
+    assert checked >= 60
     carousel = scenario.carousel(script)
     for card_id, pdf_title in (("sifah-raya", "Home details"), ("salalah-06", "Floor plan & specs")):
         buttons = warmup._card_buttons(carousel, homes.find_card(stock, card_id))

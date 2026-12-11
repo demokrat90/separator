@@ -12,6 +12,9 @@ of the script with its buttons, the other coast, the plan of the first card,
 the call form, the booked answer on a sample form, the nudge, and what
 happens to sample typed answers right after "Choose call time" and "Book a
 call" on the first card (a day and time books the call while the model is off).
+Nodes are as the lead's entry gets them (its quiz page: community_slug, ''
+= home page; by_entry), each marked reachable or not for that entry; the
+other coast is not built for a lead from a resort's page.
 Problems are listed at the end of each file and in DIR/summary.md.
 """
 
@@ -72,8 +75,8 @@ def _message_dump(message):
     return {"readable": message.readable, "payload": message.payload}
 
 
-def _node_dump(script, node_id):
-    node = scenario.nodes(script).get(node_id) or {}
+def _node_dump(script, node_id, entry=""):
+    node = scenario.entry_nodes(script, entry).get(node_id) or {}
     return {
         "buttons": [
             {"title": b.get("title"), "length": len(b.get("title") or ""), "go": b.get("go")}
@@ -143,6 +146,10 @@ class Command(BaseCommand):
                 f"{item.get('payload', {}).get('property_type')!r}"
             )
             summary.append(
+                f"- entry: {result.get('entry') or 'home page'}; nodes not reachable for it: "
+                f"{', '.join(sorted(n for n, v in result['nodes'].items() if not v.get('reachable'))) or '—'}"
+            )
+            summary.append(
                 f"- {result['carousel'].get('kind')}: {len(cards)} cards, longest text {longest}/160; "
                 f"tz {result.get('tz')} ({result.get('tz_zone')}, by {result.get('tz_source')})"
             )
@@ -205,10 +212,14 @@ class Command(BaseCommand):
         result["tz_source"] = source
         stock_problem = homes.stock_problem(flow.warmup_homes, flow.warmup_prices_max_age_days, today)
         picked, exact = (
-            homes.pick_with_match(flow.warmup_homes, payload, scenario.max_cards(script))
+            homes.pick_with_match(
+                flow.warmup_homes, payload, scenario.max_cards(script), type_cards=scenario.type_caption(script)
+            )
             if not stock_problem
             else ([], True)
         )
+        entry = scenario.entry(payload)
+        result["entry"] = entry
         result["exact_match"] = exact
         good, card_problems = warmup.usable_cards(ctx, picked)
         problems += [f"card dropped: {p}" for p in card_problems]
@@ -258,22 +269,32 @@ class Command(BaseCommand):
             **warmup.form_values(script, self._sample_form(script)),
         }
         nodes = {}
+        reachable = scenario.reachable_nodes(script, entry)
         for node_id in scenario.nodes(script):
             tidy = node_id in ("plan", "plan_missing")
             message = attempt(
                 f"node {node_id}",
                 lambda node_id=node_id, tidy=tidy: warmup.node_message(ctx, node_id, sample_values, tidy=tidy),
             )
-            nodes[node_id] = {**_node_dump(script, node_id), "message": _message_dump(message) if message else None}
+            nodes[node_id] = {
+                **_node_dump(script, node_id, entry),
+                "reachable": node_id in reachable,
+                "message": _message_dump(message) if message else None,
+            }
         result["nodes"] = nodes
         result["bridge"] = nodes.get("bridge")
         result["nudge"] = nodes.get("nudge")
-        result["buttons_after"] = self._buttons_after(ctx, script, sample_values, sorted({c.community for c, _ in good}))
-
-        community = homes.other_community(
-            flow.warmup_homes, payload, sorted({c.community for c, _ in good}), [c.card_id for c, _ in good]
+        result["buttons_after"] = self._buttons_after(
+            ctx, script, sample_values, sorted({c.community for c, _ in good}), entry, reachable
         )
-        other = {"community": community}
+
+        community = None
+        other = {"community": None, "hidden": "lead from a resort's page"}
+        if warmup.other_coast_shown(payload):
+            community = homes.other_community(
+                flow.warmup_homes, payload, sorted({c.community for c, _ in good}), [c.card_id for c, _ in good]
+            )
+            other = {"community": community}
         if community:
             other_good, other_problems = warmup.usable_cards(ctx, homes.pick_other(flow.warmup_homes, community))
             problems += [f"other coast card dropped: {p}" for p in other_problems]
@@ -324,17 +345,19 @@ class Command(BaseCommand):
         return result
 
     @staticmethod
-    def _buttons_after(ctx, script, values, shown):
+    def _buttons_after(ctx, script, values, shown, entry, reachable):
         """Node buttons as this dialogue would get them: a topic already read
-        gives its place to an unread one; no "Show other coast" once both
-        resorts were in the carousel."""
+        gives its place to an unread one (none left, for a resort's lead: to
+        "Not ready yet"); no "Show other coast" once both resorts were in the
+        carousel, or for a resort's lead."""
         result = {}
-        topic_ids = [go for go, _title in scenario.topics(script)]
-        cases = [("coasts after the carousel", "coasts", [])]
+        topic_ids = [go for go, _title in scenario.topics(script, entry)]
+        cases = [("coasts after the carousel", "coasts", [])] if "coasts" in reachable else []
         for node_id in topic_ids:
             read = [t for t in topic_ids if t != node_id]
             cases.append((f"{node_id} after {' and '.join(read[:1])}", node_id, read[:1]))
         cases.append(("plan after every topic", "plan", topic_ids))
+        cases.append(("plan_missing after every topic", "plan_missing", topic_ids))
         saved = (ctx.dialogue.seen_nodes, ctx.dialogue.communities_shown)
         try:
             for label, node_id, read in cases:

@@ -170,6 +170,18 @@ def record_card(home):
     )
 
 
+def lot_cards(home):
+    """The record's lots (variants with a price) as cards; [] without lots."""
+    return [card for card in variant_cards(home) if card.variant is not None]
+
+
+def type_card(home):
+    """One card for a home type with several lots: the record's id (its plan
+    and call buttons work as for any record card), "from" the cheapest lot."""
+    cheapest = _cheapest_first(lot_cards(home))[0]
+    return Card(card_id=home["id"], home=home, usd=cheapest.usd, omr=cheapest.omr, exact=False)
+
+
 def variant_cards(home):
     """One card per variant (exact price); a record without variants: itself."""
     variants = home.get("variants")
@@ -253,11 +265,14 @@ def _per_record(homes):
     return _cheapest_first([record_card(home) for home in homes])
 
 
-def _cards_of(homes, limit):
+def _cards_of(homes, limit, type_cards=False):
     """One card per record (its "from" price), so many lots of one home type
     never crowd out the others; a selection of one record: its lots, cheapest
-    first, at most LOTS_MAX."""
+    first, at most LOTS_MAX - or, with type_cards (the script has
+    single_type_caption) and more than one lot, one "from" card of the type."""
     if len(homes) == 1:
+        if type_cards and len(lot_cards(homes[0])) > 1:
+            return [type_card(homes[0])]
         return _cheapest_first(variant_cards(homes[0]))[: min(limit, LOTS_MAX)]
     return _per_record(homes)[:limit]
 
@@ -335,24 +350,24 @@ def _misses(home, types, beds, months):
     return (miss_type + miss_beds + miss_keys, far_beds, home["usd"])
 
 
-def pick_with_match(stock, payload, limit=scenario.CARDS_MAX):
+def pick_with_match(stock, payload, limit=scenario.CARDS_MAX, type_cards=False):
     """(cards, exact). Without bedrooms / timing in the quiz: pick() as it
     always was, exact. With them: the exact matches (type, bedrooms within the
     record's range, keys in the timing range) go through rules 3-5; with no
     exact match, the closest homes of the same resort (never another resort):
     fewest misses, then nearest in bedrooms, then price; half of the places to
     the type asked for, half to what keeps the other wishes; exact=False (the
-    carousel then takes closest_caption)."""
+    carousel then takes closest_caption). type_cards: see _cards_of."""
     payload = payload if isinstance(payload, dict) else {}
     beds = wanted_bedrooms(payload)
     months = wanted_months(payload)
     if beds is None and months is None:
-        return _pick(stock, payload, limit)
+        return _pick(stock, payload, limit, type_cards)
     house_name = str(payload.get("house_name") or "").strip().lower()
     if house_name and any(str(h.get("title") or "").strip().lower() == house_name for h in records(stock)):
         # Rule 3 on the whole stock: the house of the site's card stays first;
         # only the other cards are narrowed to the bedrooms / timing.
-        cards, exact = _pick(stock, payload, limit)
+        cards, exact = _pick(stock, payload, limit, type_cards)
         house = cards[:1] if cards and cards[0].title.strip().lower() == house_name else []
         rest = cards[len(house):]
         fitting = [card for card in rest if _misses(card.home, None, beds, months)[0] == 0]
@@ -366,7 +381,7 @@ def pick_with_match(stock, payload, limit=scenario.CARDS_MAX):
     if exact:
         exact_ids = {h["id"] for h in exact}
         narrowed = dict(stock, homes=[h for h in records(stock) if h.get("id") in exact_ids])
-        return _pick(narrowed, payload, limit)
+        return _pick(narrowed, payload, limit, type_cards)
     ranked = sorted(candidates, key=lambda h: _misses(h, types, beds, months))
     if not ranked:
         return [], False
@@ -380,16 +395,21 @@ def pick_with_match(stock, payload, limit=scenario.CARDS_MAX):
     return [record_card(home) for home in near[:limit]], False
 
 
-def pick(stock, payload, limit=scenario.CARDS_MAX):
+def pick(stock, payload, limit=scenario.CARDS_MAX, type_cards=False):
     """The cards for the lead's quiz answers (rules 3-8 of the spec, plus the
     optional bedrooms / timing answers: see pick_with_match)."""
-    return pick_with_match(stock, payload, limit)[0]
+    return pick_with_match(stock, payload, limit, type_cards)[0]
 
 
-def _pick(stock, payload, limit):
+def _pick(stock, payload, limit, type_cards=False):
     """Rules 3-8 on the stock given: (cards, exact). exact = every card is
     what the answers asked for (the carousel may say "match your answers");
-    False when the answers had no match and other homes are shown."""
+    False when the answers had no match and other homes are shown.
+
+    A lead from a resort's page (community_slug) only ever gets homes of that
+    resort: the closest ones too, and a site card's house of the other resort
+    is not taken (the lead may not know that resort); none there: no cards
+    (the start falls back to a person)."""
     homes = usable(stock)
     community = str(payload.get("community_slug") or "").strip()
     types = wanted_types(payload.get("property_type"))
@@ -399,6 +419,8 @@ def _pick(stock, payload, limit):
     # 3. A house card button on the site.
     if house_name:
         house = next((h for h in records(stock) if str(h.get("title") or "").strip().lower() == house_name), None)
+        if house is not None and community and house.get("community") != community:
+            house = None
         if house is not None and house.get("community"):
             same_resort = [h for h in homes if h["community"] == house["community"]]
             if valid_record(house) and not waitlist:
@@ -417,7 +439,7 @@ def _pick(stock, payload, limit):
     if community and types:
         matching = [h for h in in_resort if h["type"] in types]
         if matching:
-            return _cards_of(matching, limit), True
+            return _cards_of(matching, limit, type_cards), True
         return _per_record(in_resort)[:limit], False
 
     # 5. Resort only: one card per record.
@@ -525,6 +547,43 @@ def card_fields(card, carousel):
     return fields
 
 
+_LOT_GARDEN = re.compile(r"^(\d+(?:\.\d+)?)\s*(\S.*)$")
+
+
+def garden_range(card, carousel):
+    """{garden_range} of a type card: " + <min>-<max> <unit>" over its lots'
+    gardens (their labels, e.g. "190 m² garden" ... "183 m² garden" ->
+    " + 183-197 m² garden"); the lots' gardens all the same, missing or not
+    alike: the card's {garden_or_plot}. No area: without the " + "."""
+    fields = card_fields(card, carousel)
+    sizes = []
+    units = set()
+    for lot in lot_cards(card.home):
+        found = _LOT_GARDEN.match(stock_text(lot.label))
+        if not found:
+            return fields["garden_or_plot"]
+        sizes.append((float(found.group(1)), found.group(1)))
+        units.add(found.group(2).strip())
+    if len(units) != 1 or len({size for size, _text in sizes}) < 2:
+        return fields["garden_or_plot"]
+    low, high = min(sizes)[1], max(sizes)[1]
+    text = f"{low}-{high} {units.pop()}"
+    return text if not fields["bua"].strip() else " + " + text
+
+
+def type_fields(card, carousel):
+    """The placeholders of single_type_caption: the card's fields, {n} lots,
+    {garden_range}, {usd} / {omr} of the cheapest lot."""
+    lots = lot_cards(card.home)
+    fields = card_fields(card, carousel)
+    if lots:
+        cheapest = _cheapest_first(lots)[0]
+        fields["usd"], fields["omr"] = _thousands(cheapest.usd), _thousands(cheapest.omr)
+    fields["n"] = str(len(lots))
+    fields["garden_range"] = garden_range(card, carousel)
+    return fields
+
+
 def card_body(card, carousel):
     """(text, problem): the card text and '' or why it cannot be sent (over
     160 chars / 2 line breaks, a missing value). Never cut silently."""
@@ -607,7 +666,16 @@ def stock_placeholder_problems(script, stock):
     available = stock_values(stock)
     problems = []
     for node_id, node in scenario.nodes(script).items():
-        for name in sorted(scenario.placeholders(node.get("text") or "")):
-            if STOCK_PLACEHOLDER.match(name) and name not in available:
-                problems.append(f"nodes.{node_id}: {{{name}}} is not in the stock")
+        texts = [("", node.get("text") or "")]
+        variants = node.get(scenario.ENTRY_KEY)
+        if isinstance(variants, dict):
+            texts += [
+                (f".{scenario.ENTRY_KEY}.{slug}", variant.get("text") or "")
+                for slug, variant in variants.items()
+                if not scenario.is_comment(slug) and isinstance(variant, dict) and isinstance(variant.get("text"), str)
+            ]
+        for where, text in texts:
+            for name in sorted(scenario.placeholders(text)):
+                if STOCK_PLACEHOLDER.match(name) and name not in available:
+                    problems.append(f"nodes.{node_id}{where}: {{{name}}} is not in the stock")
     return problems

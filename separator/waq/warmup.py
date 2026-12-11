@@ -136,6 +136,7 @@ WINDOW_CLOSED = "24 h window closed"
 NOTICE_HUMAN = "AI: клиент просит ответить в чате"
 NOTICE_MISCONFIGURED = "AI: прогрев — сообщение не отправлено, ошибка настройки сценария"
 NOTICE_NO_OTHER_COAST = "AI: прогрев — нет домов второго курорта"
+NOTICE_OTHER_COAST_HIDDEN = "AI: прогрев — второй курорт не показан (заявка со страницы курорта)"
 BOOKED_NOT_UPDATED = "запись есть, стадия не изменена"
 FORM_TEXT = "форма отправлена"
 SAID_LABEL = "клиент написал"
@@ -236,8 +237,26 @@ def tz_label(script, phone, payload=None):
 
 
 def _base_values(ctx):
-    """Every node: {tz} and the stock's prices ({usd_<id>}..., homes.stock_values)."""
-    return {**homes.stock_values(ctx.flow.warmup_homes), "tz": tz_label(ctx.script, ctx.lead.phone, ctx.lead.payload)}
+    """Every node: the script's phrases, {tz} and the stock's prices
+    ({usd_<id>}..., homes.stock_values)."""
+    return {
+        **scenario.phrases(ctx.script),
+        **homes.stock_values(ctx.flow.warmup_homes),
+        "tz": tz_label(ctx.script, ctx.lead.phone, ctx.lead.payload),
+    }
+
+
+def entry_of(lead):
+    """The lead's entry (scenario.entry): its quiz page's community_slug, ''
+    for the home page."""
+    return scenario.entry(getattr(lead, "payload", None))
+
+
+def other_coast_shown(payload):
+    """The other resort may be offered ("See other resort", other_coast_caption)
+    only to a lead from the home page: one from a resort's page may not know
+    the other resort, and it is never named to them."""
+    return not scenario.entry(payload)
 
 
 def _card_values(ctx, card):
@@ -253,26 +272,45 @@ def _card_values(ctx, card):
 SEEN_NODES_MAX = 50
 
 
-def _reply_buttons(node_id, node, dialogue=None, script=None):
-    """The node's buttons for this dialogue: a topic already read (or this
-    node itself) gives its place to the first unread topic of the bridge, or
-    is dropped; "Show other coast" is dropped once both resorts were shown.
+NOTREADY = "notready"
+
+
+def _notready_title(script):
+    """The title the script gives a button to `notready` ('' if none)."""
+    for node in scenario.nodes(script).values():
+        for button in node.get("buttons") or []:
+            if isinstance(button, dict) and button.get("go") == NOTREADY and button.get("title"):
+                return button["title"]
+    return ""
+
+
+def _reply_buttons(node_id, node, dialogue=None, script=None, entry=""):
+    """The node's buttons for this dialogue (`node` as resolved for the
+    lead's entry): a topic already read (or this node itself) gives its place
+    to the first unread topic of the entry's bridge, or is dropped; "Show
+    other coast" is dropped once both resorts were shown, and always for a
+    lead from a resort's page. For such a lead, a read topic with no unread
+    one left gives its place to "Not ready yet" (if the node has none yet).
     A button keeps its index in the node (an @slot title is read by it)."""
+    script = script or {}
     seen = set(getattr(dialogue, "seen_nodes", None) or []) | {node_id}
     both_shown = len(set(getattr(dialogue, "communities_shown", None) or [])) >= 2
-    topic_list = scenario.topics(script or {})
+    topic_list = scenario.topics(script, entry)
     topic_ids = {go for go, _title in topic_list}
     raw = [b for b in node.get("buttons") or [] if isinstance(b, dict)]
     taken = {b["go"] for b in raw}
     result = []
     for index, button in enumerate(raw):
         go, title = button["go"], button["title"]
-        if go == scenario.ACTION_OTHER_COAST and both_shown:
+        if go == scenario.ACTION_OTHER_COAST and (both_shown or entry):
             continue
         if go in topic_ids and go in seen:
             unread = next(((t, n) for t, n in topic_list if t not in seen and t not in taken), None)
             if unread is None:
-                continue
+                notready = _notready_title(script) if entry else ""
+                if not notready or NOTREADY in taken or NOTREADY not in scenario.nodes(script):
+                    continue
+                unread = (NOTREADY, notready)
             go, title = unread
             taken.add(go)
         result.append({"id": scenario.go_button_id(go, index), "title": title, "node": node_id})
@@ -317,7 +355,8 @@ def node_message(ctx, node_id, values=None, tidy=False):
     Misconfigured (missing node, empty text, unfilled placeholder, limits).
     tidy: a node filled with card fields whose values may be empty (plan,
     plan_missing) loses dangling separators, double spaces, empty lines."""
-    all_nodes = scenario.nodes(ctx.script)
+    entry = entry_of(ctx.lead)
+    all_nodes = scenario.entry_nodes(ctx.script, entry)
     node = all_nodes.get(node_id)
     if node is None:
         raise scenario.Misconfigured(f"node {node_id} is missing")
@@ -338,7 +377,7 @@ def node_message(ctx, node_id, values=None, tidy=False):
         raise scenario.Misconfigured(f"node {node_id}: empty text")
     if len(text) > scenario.BODY_MAX:
         raise scenario.Misconfigured(f"node {node_id}: {len(text)} chars after filling, max {scenario.BODY_MAX}")
-    buttons = _reply_buttons(node_id, node, ctx.dialogue, ctx.script)
+    buttons = _reply_buttons(node_id, node, ctx.dialogue, ctx.script, entry)
     if buttons:
         payload = {
             "messaging_product": "whatsapp",
@@ -475,7 +514,11 @@ def single_text(ctx, card, caption_key="caption"):
     card's own text. {price_from}: the configured word before a "from" price."""
     carousel = scenario.carousel(ctx.script)
     values = {**_card_values(ctx, card), "price_from": _price_from(carousel, card)}
-    if caption_key == "caption":
+    if caption_key == "caption" and is_type_card(card) and scenario.type_caption(ctx.script):
+        # One home type with several lots, one "from" card: single_type_caption.
+        values.update(homes.type_fields(card, carousel))
+        template = carousel["single_type_caption"]
+    elif caption_key == "caption":
         template = carousel["single_caption"]
     elif caption_key == "closest_caption" and (carousel.get("single_closest_caption") or "").strip():
         template = carousel["single_closest_caption"]
@@ -486,6 +529,11 @@ def single_text(ctx, card, caption_key="caption"):
         caption = scenario.render(carousel.get(caption_key) or "", ctx.caption_values or {}).strip()
         return f"{caption}\n\n{body}".strip()
     return scenario.tidy_card_text(scenario.render(template, values)).strip()
+
+
+def is_type_card(card):
+    """A record's card (not one lot) whose record has more than one lot."""
+    return card.variant is None and len(homes.lot_cards(card.home)) > 1
 
 
 def _price_from(carousel, card):
@@ -792,7 +840,9 @@ def start(dialogue_id, question=None):
     exact = True
     if not problem:
         ctx = Context(dialogue, lead, flow, script, None)
-        cards, exact = homes.pick_with_match(flow.warmup_homes, lead.payload, scenario.max_cards(script))
+        cards, exact = homes.pick_with_match(
+            flow.warmup_homes, lead.payload, scenario.max_cards(script), type_cards=scenario.type_caption(script)
+        )
         good = _cards_for(ctx, cards)
         if not good:
             problem = homes.PROBLEM_NO_HOMES
@@ -1078,7 +1128,7 @@ def _slot_title(dialogue_id, button_id, fallback_title):
     is the one the button was last sent with)."""
     dialogue = WaqDialogue.objects.get(pk=dialogue_id)
     flow = dialogue.flow
-    all_nodes = scenario.nodes(flow.warmup_script if flow else {})
+    all_nodes = scenario.entry_nodes(flow.warmup_script if flow else {}, entry_of(_lead(dialogue)))
     try:
         index = int(button_id.rsplit(":", 1)[1])
     except (IndexError, ValueError):
@@ -1155,6 +1205,11 @@ def other_coast(dialogue_id):
     flow = lead.flow
     script = flow.warmup_script if flow and isinstance(flow.warmup_script, dict) else {}
     stock = flow.warmup_homes if flow else {}
+    if not other_coast_shown(lead.payload):
+        # Only from an old button (no node offers it to this lead any more).
+        _event(lead, WaqEvent.KIND_WARMUP, step="other coast hidden", entry=entry_of(lead))
+        notify.notify(lead, notify.KIND_WARMUP, f"{NOTICE_OTHER_COAST_HIDDEN} · {(lead.project or '').strip() or '—'}")
+        return send_node(dialogue_id, "holding").status
     community = homes.other_community(stock, lead.payload, dialogue.communities_shown, dialogue.homes_shown)
     good = []
     if community and not homes.stock_problem(stock, flow.warmup_prices_max_age_days, timezone.localdate()):
