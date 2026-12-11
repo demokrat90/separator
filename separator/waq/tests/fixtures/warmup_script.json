@@ -304,7 +304,8 @@
   "booked": "TEST NOTE booked",
   "human": "TEST NOTE human",
   "stopped": "TEST NOTE stopped",
-  "fallback": "TEST NOTE fallback"
+  "fallback": "TEST NOTE fallback",
+  "call_requested": "TEST NOTE call_requested"
  },
  "form_fields": {
   "day": "day",

@@ -116,6 +116,19 @@ TZ_NAMED = re.compile(
     r"|мск|по\s+москв|по\s+дуба|по\s+оаэ|по\s+оман|по\s+лондон|\bпо\s+\w+\s+времени",
     re.IGNORECASE,
 )
+# A whole typed message equal to one of these (case, outer spaces and
+# punctuation aside) after the call node is the "As soon as possible" button:
+# booked_asap. "now" inside a longer text ("now is not good, tomorrow 3pm")
+# is an ordinary typed time.
+ASAP_TYPED = ("now", "right now", "asap", "as soon as possible")
+_ASAP_EDGES = re.compile(r"^[\s\W_]+|[\s\W_]+$")
+
+
+def is_asap(text):
+    words = re.sub(r"\s+", " ", _ASAP_EDGES.sub("", (text or "").lower()))
+    return words in ASAP_TYPED
+
+
 # A {slot} longer than this (or cut) is not repeated: booked_slot_long.
 SLOT_SHORT_MAX = 40
 # "Not now", "not right now", "not yet", "maybe later": a no, taken out of
@@ -1085,19 +1098,23 @@ def wants_slot(flow, last_node):
 TYPED_STOP = "stop"
 TYPED_BUTTON = "button"
 TYPED_SLOT = "slot"
+TYPED_ASAP = "asap"
 TYPED_TEXT = "text"
 
 
 def read_typed(text, last_buttons, slot_wanted):
     """A typed message, in this order: a stop word; a button title (the tap);
-    if slot_wanted, a day and time that is not a question about a bot. Returns
-    (TYPED_STOP, ''), (TYPED_BUTTON, button id), (TYPED_SLOT, {slot}) or
+    if slot_wanted, "now" / "asap" as the whole message (is_asap), then a day
+    and time that is not a question about a bot. Returns (TYPED_STOP, ''),
+    (TYPED_BUTTON, button id), (TYPED_ASAP, {slot}), (TYPED_SLOT, {slot}) or
     (TYPED_TEXT, '') = free_text (the bot node, holding or the model)."""
     if re.sub(r"\s+", "", text or "").lower() in STOP_MESSAGES:
         return TYPED_STOP, ""
     matched = match_button(last_buttons, text)
     if matched:
         return TYPED_BUTTON, matched
+    if slot_wanted and is_asap(text):
+        return TYPED_ASAP, clean_slot(text)
     if slot_wanted and not BOT_QUESTION.search(text or "") and looks_like_time(text):
         slot = clean_slot(text)
         if slot:
@@ -1134,6 +1151,12 @@ def _dispatch(dialogue, lead, message):
         return action(dialogue.id, scenario.ACTION_STOP)
     if kind == TYPED_BUTTON:
         return tap(dialogue.id, value, text)
+    if kind == TYPED_ASAP:
+        _event(lead, WaqEvent.KIND_WARMUP, step="asap typed", node=dialogue.last_node)
+        script = lead.flow.warmup_script if lead.flow_id and isinstance(lead.flow.warmup_script, dict) else {}
+        # An older script without booked_asap: booked_slot, as before.
+        answer = scenario.BOOKED_ASAP if scenario.BOOKED_ASAP in scenario.nodes(script) else None
+        return booking_slot(dialogue.id, value, said=text, answer=answer)
     if kind == TYPED_SLOT:
         _event(lead, WaqEvent.KIND_WARMUP, step="slot typed", node=dialogue.last_node)
         return booking_slot(dialogue.id, value, said=text)
@@ -1497,7 +1520,8 @@ def _booked_card(dialogue):
 def hand_over(dialogue_id):
     """A call button: the deal goes to the manager now, once per dialogue -
     stage and responsible (warmup_booked_*), a comment and a notification
-    ("клиент попросил звонок", no time yet, the customer's local time).
+    ("клиент попросил звонок", no time yet, the customer's local time), the
+    open line note call_requested (if the script has one).
     Marked under the row lock (booking.requested_at) before any effect: a
     second tap, or the time chosen later, never repeats them. Nothing while
     the dialogue does not answer or the flow may not send (manual stop,
@@ -1522,6 +1546,7 @@ def hand_over(dialogue_id):
     text = call_text(True, "", local_now(lead.phone, lead.payload), card.title if card else "")
     _comment(lead, text)
     notify.notify(lead, notify.KIND_BOOKED, text)
+    _open_line_note(lead, "call_requested")  # the script's note; none = nothing
     if deal_failed:
         alerts.send_alert(f"warmup call request, but the deal was not updated (deal {lead.deal_id})")
         notify.notify(lead, notify.KIND_DEAL_NOT_UPDATED, f"{COMMENT_BOOKED} · {BOOKED_NOT_UPDATED}")

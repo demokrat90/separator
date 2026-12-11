@@ -16,7 +16,7 @@ Shape (see the spec, addendum A/B/E):
                         "day_buttons": {"from_hour", "to_hour", "buttons"},
                         "by_entry": {"<community_slug>": {"text", "buttons"}}}},
      "phrases": {"<name>": "text" | {"text", "by_entry": {"<community_slug>": "text"}}},
-     "openline_notes": {"start", "booked", "human", "stopped", "operator", "fallback"},
+     "openline_notes": {"start", "booked", "human", "stopped", "operator", "fallback", "call_requested"},
      "form_fields": {"day": "<form key>", "time": "<form key>", "format": "<form key>"},
      "tz_label": "{city} ...",
      "flow_data": {"<form data key>": "text with {tz} {min_date} {max_date}" | list | number}}
@@ -123,7 +123,8 @@ CAROUSEL_PLACEHOLDERS = {
     "home_label": frozenset(CARD_FIELDS),
 }
 OVERRIDE_FIELDS = ("resort_short", "bua", "garden_or_plot")
-NOTE_KEYS = ("start", "booked", "human", "stopped", "operator", "fallback")
+# call_requested: at a call button's hand-over (once per dialogue, v4).
+NOTE_KEYS = ("start", "booked", "human", "stopped", "operator", "fallback", "call_requested")
 FORM_FIELD_KEYS = ("day", "time", "format")
 TOP_LEVEL_KEYS = (
     "bridge_delay_seconds",

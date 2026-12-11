@@ -44,6 +44,11 @@ SAMPLE_TYPED = (
     "and please call on WhatsApp, not Zoom",
     "15 Dec",
     "Tomorrow morning",
+    "now",
+    " ASAP! ",
+    "As soon as possible.",
+    "Right now",
+    "now is not good, tomorrow 3pm",
     "What is the payment plan?",
     "Is it ready by March?",
     "Not now",
@@ -215,7 +220,7 @@ class Command(BaseCommand):
                 )
                 for entry in typed["answers"]:
                     said = entry["text"].replace("\n", "\\n")
-                    if entry["kind"] == "slot":
+                    if entry["kind"] in ("slot", "asap"):
                         answer = ((entry.get("message") or {}).get("readable") or "(not built)").replace("\n", " ")
                         summary.append(f"  - {said!r} → slot {entry['slot']!r} → {entry['node']}: {answer}")
                     else:
@@ -489,11 +494,13 @@ class Command(BaseCommand):
         for text in SAMPLE_TYPED:
             kind, value = warmup.read_typed(text, asked.buttons, slot_wanted)
             entry = {"text": text, "kind": kind}
-            if kind == warmup.TYPED_SLOT:
+            if kind in (warmup.TYPED_SLOT, warmup.TYPED_ASAP):
                 values = {"slot": value, "summary": f"{value} ({zone})"}
                 if card is not None:
                     values.update(warmup._card_values(ctx, card))
                 node_id = warmup.booked_slot_node(ctx.script, value)
+                if kind == warmup.TYPED_ASAP and scenario.BOOKED_ASAP in scenario.nodes(ctx.script):
+                    node_id = scenario.BOOKED_ASAP
                 message = attempt(f"{node_id} for {text!r}", lambda: warmup.node_message(ctx, node_id, values))
                 entry.update(
                     slot=value, slot_length=len(value), node=node_id, then=f"{node_id}; the bot is out; deal: booked stage"

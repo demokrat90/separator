@@ -535,3 +535,114 @@ def test_real_script_v4_call_step():
             text = entry_nodes[node_id]["text"].lower()
             for banned in ("schedule", "confirm", "right here", "in this chat"):
                 assert banned not in text, (entry, node_id, banned)
+
+
+# ---------------------------------- typed "now" / "asap", the call note (v4 b)
+
+
+@pytest.mark.parametrize("typed", ["now", "  NOW!  ", "Right now.", "right   now", "asap", "ASAP!!", "As soon as possible", "as soon as possible..."])
+@pytest.mark.parametrize("how", ["call", "card"])
+def test_typed_now_or_asap_as_the_whole_message_is_the_asap_button(v4, monkeypatch, typed, how):
+    w = v4
+    at_local(monkeypatch, 21)
+    dialogue = dialogue_for(w.flow)
+    if how == "call":
+        warmup.process(dialogue.id, tap("waq:go:@call", "Choose call time", "wamid.A"))
+    else:
+        warmup.process(dialogue.id, tap("waq:book:salalah-06~1", "Book a call", "wamid.A"))
+    assert warmup.process(dialogue.id, text_message(typed, "wamid.B")) == "booked (sent)"
+    assert body_of(last(w.bot)) == "TEST BOOKED_ASAP"
+    assert state_of(dialogue) == WaqDialogue.STATE_BOOKED
+    assert len(deal_updates(w)) == 1 and len(booked_notes(w)) == 2
+    assert booked_notes(w)[1].startswith("AI: ЗАПИСЬ НА ЗВОНОК · клиент выбрал время: ")
+
+
+@pytest.mark.parametrize(
+    "typed, slot",
+    [
+        ("now is not good, tomorrow 3pm", "now is not good, tomorrow 3pm"),
+        ("call me now", "call me now"),
+        ("asap tomorrow", "asap tomorrow"),
+        ("not now", None),  # not a time at all: holding
+    ],
+)
+def test_now_inside_a_longer_text_is_an_ordinary_typed_time(v4, monkeypatch, typed, slot):
+    w = v4
+    at_local(monkeypatch, 21)
+    dialogue = dialogue_for(w.flow)
+    warmup.process(dialogue.id, tap("waq:go:@call", "Choose call time", "wamid.A"))
+    result = warmup.process(dialogue.id, text_message(typed, "wamid.B"))
+    if slot is None:
+        assert result == "holding (sent)"
+        return
+    assert result == "booked (sent)"
+    assert body_of(last(w.bot)) == render(w, "booked_slot", SALALAH_VILLA, slot=slot)
+    dialogue.refresh_from_db()
+    assert dialogue.booking["slot"] == slot
+
+
+def test_typed_now_elsewhere_is_not_a_booking(v4):
+    w = v4
+    dialogue = dialogue_for(w.flow)
+    assert warmup.process(dialogue.id, text_message("now", "wamid.B")) == "holding (sent)"
+    assert deal_updates(w) == []
+
+
+def test_typed_asap_on_a_script_without_booked_asap_answers_booked_slot(w):
+    """An old dialogue on the v3 fixture (no booked_asap node)."""
+    dialogue = dialogue_for(w.flow)
+    warmup.process(dialogue.id, tap("waq:go:@call", "Choose call time", "wamid.A"))
+    assert warmup.process(dialogue.id, text_message("asap", "wamid.B")) == "booked (sent)"
+    assert body_of(last(w.bot)) == render(w, "booked_slot", SALALAH_VILLA, slot="asap")
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("now", True), (" Now. ", True), ("RIGHT NOW!", True), ("a.s.a.p", False), ("now please", False),
+    ("not now", False), ("as soon as possible?", True), ("", False),
+])
+def test_is_asap(text, expected):
+    assert warmup.is_asap(text) is expected
+
+
+def open_line(w):
+    return [e["args"][2] for e in w.bot.open_line]
+
+
+def test_call_tap_sends_the_call_note_once(v4, monkeypatch):
+    w = v4
+    at_local(monkeypatch, 12)
+    dialogue = dialogue_for(w.flow)
+    warmup.process(dialogue.id, tap("waq:go:@call", "Choose call time", "wamid.A"))
+    assert open_line(w).count("TEST NOTE call_requested") == 1
+    assert "TEST NOTE booked" not in open_line(w)
+    warmup.process(dialogue.id, tap("waq:book:salalah-06~1", "Book a call", "wamid.B"))
+    warmup.process(dialogue.id, tap("waq:go:@call", "Choose call time", "wamid.C"))
+    assert open_line(w).count("TEST NOTE call_requested") == 1
+    warmup.process(dialogue.id, tap("waq:go:@slot:d1", "Later today", "wamid.D"))
+    # The "booked" note after the time stays.
+    assert open_line(w).count("TEST NOTE call_requested") == 1
+    assert open_line(w).count("TEST NOTE booked") == 1
+
+
+def test_no_call_note_in_the_script_sends_none(v4):
+    w = v4
+    del w.flow.warmup_script["openline_notes"]["call_requested"]
+    w.flow.save()
+    dialogue = dialogue_for(w.flow)
+    warmup.process(dialogue.id, tap("waq:go:@call", "Choose call time", "wamid.A"))
+    assert len(deal_updates(w)) == 1
+    assert not any("call_requested" in note for note in open_line(w))
+
+
+def test_unknown_note_key_is_still_refused(v4):
+    script = base_v4(v4)
+    script["openline_notes"]["call_request"] = "x"
+    assert any("openline_notes.call_request: unknown key" in e for e in scenario.validate(script))
+
+
+@pytest.mark.skipif(not os.environ.get("WAQ_WARMUP_REAL_DIR"), reason="WAQ_WARMUP_REAL_DIR is not set")
+def test_real_script_has_the_call_note():
+    real = Path(os.environ["WAQ_WARMUP_REAL_DIR"])
+    script = json.loads((real / "warmup-script.json").read_text(encoding="utf-8"))
+    assert scenario.note(script, "call_requested")
+    assert scenario.note(script, "booked")
