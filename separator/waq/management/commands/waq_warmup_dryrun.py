@@ -1,7 +1,8 @@
 """What the warmup dialogue would send for given quiz answers - nothing is sent.
 
     manage.py waq_warmup_dryrun --campaign 24553754792 --payload leads.json \
-        [--script warmup-script.json] [--homes homes.json] [--today YYYY-MM-DD] --out DIR
+        [--script warmup-script.json] [--homes homes.json] [--today YYYY-MM-DD] \
+        [--local-time HH:MM] --out DIR
 
 No database writes and no HTTP (Graph, Bitrix, Telegram, Anthropic): the flow
 is read (if it exists) and overridden by the files given. For each lead of the
@@ -11,7 +12,11 @@ card: id, text, length, line breaks, image, buttons), the bridge, every node
 of the script with its buttons, the other coast, the plan of the first card,
 the call form, the booked answer on a sample form, the nudge, and what
 happens to sample typed answers right after "Choose call time" and "Book a
-call" on the first card (a day and time books the call while the model is off).
+call" on the first card (a day and time books the call while the model is off),
+and the call step: the hand-over at the tap (stage, responsible, the comment
+and notification for people), the call node with its time buttons for the
+customer's local time (--local-time HH:MM on --today, in each lead's zone;
+default now), and each button's answer with the second notification.
 Nodes are as the lead's entry gets them (its quiz page: community_slug, ''
 = home page; by_entry), each marked reachable or not for that entry; the
 other coast is not built for a lead from a resort's page.
@@ -19,7 +24,7 @@ Problems are listed at the end of each file and in DIR/summary.md.
 """
 
 import json
-from datetime import date
+from datetime import date, datetime, time
 from pathlib import Path
 
 from django.core.management.base import BaseCommand, CommandError
@@ -75,13 +80,20 @@ def _message_dump(message):
     return {"readable": message.readable, "payload": message.payload}
 
 
+def _buttons_dump(buttons):
+    return [{"title": b.get("title"), "length": len(b.get("title") or ""), "go": b.get("go")} for b in buttons or []]
+
+
 def _node_dump(script, node_id, entry=""):
     node = scenario.entry_nodes(script, entry).get(node_id) or {}
+    day = node.get(scenario.DAY_BUTTONS) if isinstance(node.get(scenario.DAY_BUTTONS), dict) else None
     return {
-        "buttons": [
-            {"title": b.get("title"), "length": len(b.get("title") or ""), "go": b.get("go")}
-            for b in node.get("buttons") or []
-        ],
+        "buttons": _buttons_dump(node.get("buttons")),
+        "day_buttons": (
+            {"from_hour": day.get("from_hour"), "to_hour": day.get("to_hour"), "buttons": _buttons_dump(day.get("buttons"))}
+            if day
+            else None
+        ),
         "flow_cta": node.get("flow_cta"),
         "fallback": node.get("fallback"),
     }
@@ -96,6 +108,12 @@ class Command(BaseCommand):
         parser.add_argument("--script", default="")
         parser.add_argument("--homes", default="")
         parser.add_argument("--today", default="", help="YYYY-MM-DD for the price age check (default: today)")
+        parser.add_argument(
+            "--local-time",
+            default="",
+            help="HH:MM: the customer's local time on --today (each lead's own zone) for what depends on it: "
+            "the call node's buttons, 'у клиента сейчас' (default: now)",
+        )
         parser.add_argument("--out", required=True, help="output directory")
 
     def handle(self, *args, **options):
@@ -113,6 +131,10 @@ class Command(BaseCommand):
             today = date.fromisoformat(options["today"]) if options["today"] else timezone.localdate()
         except ValueError:
             raise CommandError("--today: expected YYYY-MM-DD")
+        try:
+            self.local_time = time.fromisoformat(options["local_time"]) if options["local_time"] else None
+        except ValueError:
+            raise CommandError("--local-time: expected HH:MM")
         leads = (_load_json(options["payload"], "--payload") or {}).get("leads") or []
         if not leads:
             raise CommandError("--payload: no leads")
@@ -124,7 +146,8 @@ class Command(BaseCommand):
         common += [f"homes: {e}" for e in homes.validate_stock(flow.warmup_homes)]
         common += [f"script: {e}" for e in homes.stock_placeholder_problems(script, flow.warmup_homes)]
         summary = [
-            f"# warmup dry run · campaign {flow.campaign_id} · {today.isoformat()}",
+            f"# warmup dry run · campaign {flow.campaign_id} · {today.isoformat()}"
+            + (f" · customer's local time {self.local_time:%H:%M}" if self.local_time else " · local time: now"),
             "",
             f"Script problems: {len([e for e in common if e.startswith('script')])}; "
             f"stock problems: {len([e for e in common if e.startswith('homes')])}; "
@@ -166,6 +189,21 @@ class Command(BaseCommand):
             for label, titles in (result.get("buttons_after") or {}).items():
                 shown_titles = " ".join(f"[{t}]" for t in titles) if isinstance(titles, list) else titles
                 summary.append(f"- buttons, {label}: {shown_titles or '(none)'}")
+            call_step = result.get("call_step") or {}
+            if call_step:
+                summary.append(f"- call step, customer's local time {call_step['local_time']}:")
+                summary.append(f"  - hand-over at the tap: {call_step['hand_over']}")
+                for asked in call_step.get("asked") or []:
+                    message = (asked.get("message") or {}).get("readable") or "(not built)"
+                    summary.append(f"  - «{asked['tap']}» → {asked.get('node')}:\n    > " + message.replace("\n", "\n    > "))
+                    summary.append(f"    - people: {asked.get('people')}")
+                    for answer in asked.get("answers") or []:
+                        if answer.get("node"):
+                            text = ((answer.get("message") or {}).get("readable") or "(not built)").replace("\n", " ")
+                            summary.append(f"    - [{answer['button']}] → {answer['node']}: {text}")
+                            summary.append(f"      - people: {answer['people']}")
+                        else:
+                            summary.append(f"    - [{answer['button']}] → {answer['then']}")
             for key, label in (("typed_after_call", "Choose call time"), ("typed_after_card_call", "Book a call")):
                 typed = result.get(key)
                 if not typed or not typed.get("asked_node"):
@@ -196,6 +234,9 @@ class Command(BaseCommand):
         dialogue = WaqDialogue(lead=lead, phone=phone, deal_id=lead.deal_id, flow=flow, last_inbound_at=timezone.now())
         dialogue.id = "dryrun"
         ctx = warmup.Context(dialogue, lead, flow, script, None)
+        if self.local_time is not None:
+            zone = warmup.localtime.client_timezone(phone, payload)
+            ctx.now = datetime.combine(today, self.local_time, tzinfo=zone)
         problems = list(common)
         result = {"deal_id": item.get("deal_id"), "payload": payload, "example_phone": phone}
 
@@ -341,6 +382,7 @@ class Command(BaseCommand):
                 "card_call", lambda: warmup.node_message(ctx, "card_call", warmup._card_values(ctx, first))
             )
             result["typed_after_card_call"] = self._typed(ctx, flow, phone, asked, first, attempt)
+        result["call_step"] = self._call_step(ctx, flow, script, phone, first, attempt)
         result["problems"] = problems
         return result
 
@@ -373,6 +415,61 @@ class Command(BaseCommand):
                 result[label] = [b["title"] for b in message.buttons]
         finally:
             ctx.dialogue.seen_nodes, ctx.dialogue.communities_shown = saved
+        return result
+
+    @staticmethod
+    def _call_step(ctx, flow, script, phone, card, attempt):
+        """A call button tapped: the hand-over (once per dialogue), the call
+        node as sent at this local time, and each of its buttons' answers."""
+        payload = ctx.lead.payload
+        moment = ctx.now or warmup.clock()
+        local = warmup.local_now(phone, payload, moment)
+        zone = warmup.zone_name(phone, payload)
+        result = {
+            "local_time": local,
+            "hand_over": (
+                f"stage {(flow.warmup_booked_stage_id or '').strip() or '(unchanged)'}, "
+                f"responsible {flow.warmup_booked_responsible_id or '(unchanged)'}, comment + notification"
+            ),
+            "asked": [],
+        }
+        taps = [("Choose call time / Book a 10-min call", "call", {}, None)]
+        if card is not None:
+            taps.append(("Book a call (first card)", "card_call", warmup._card_values(ctx, card), card))
+        for label, node_id, values, tapped_card in taps:
+            title = tapped_card.title if tapped_card is not None else ""
+            asked = attempt(f"{node_id} (call step)", lambda node_id=node_id, values=values: warmup.node_message(ctx, node_id, values))
+            entry = {"tap": label, "people": warmup.call_text(True, "", local, title)}
+            if asked is None:
+                result["asked"].append(entry)
+                continue
+            entry.update(node=asked.node, message=_message_dump(asked), answers=[])
+            for button in asked.buttons:
+                button_id, button_title = button["id"], button["title"]
+                if button_id == scenario.go_button_id(scenario.ACTION_ASAP, 0):
+                    answer_node = scenario.BOOKED_ASAP
+                elif scenario.slot_index(button_id)[1] is not None:
+                    answer_node = warmup.booked_slot_node(script, button_title)
+                else:
+                    entry["answers"].append({"button": button_title, "then": f"the tap {button_id}"})
+                    continue
+                summary = f"{button_title} ({zone})"
+                answer_values = {"slot": button_title, "summary": summary, **values}
+                message = attempt(
+                    f"{answer_node} for [{button_title}]",
+                    lambda answer_node=answer_node, answer_values=answer_values: warmup.node_message(
+                        ctx, answer_node, answer_values
+                    ),
+                )
+                entry["answers"].append(
+                    {
+                        "button": button_title,
+                        "node": answer_node,
+                        "message": _message_dump(message) if message else None,
+                        "people": warmup.call_text(False, summary, local, title),
+                    }
+                )
+            result["asked"].append(entry)
         return result
 
     @staticmethod
