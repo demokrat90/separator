@@ -717,6 +717,25 @@ def test_a_misconfigured_answer_still_hands_the_deal_over(v4):
     assert len(deal_updates(w)) == 1
 
 
+@pytest.mark.parametrize("how", ["call", "card"])
+def test_an_unexpected_error_in_the_answer_still_hands_the_deal_over(v4, monkeypatch, how):
+    """Not a Meta refusal nor a misconfigured script: any other exception in
+    building or sending the answer must not lose the hand-over."""
+    w = v4
+    dialogue = dialogue_for(w.flow)
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("unexpected")
+
+    monkeypatch.setattr(warmup, "dialogue_send", broken)
+    button = "waq:go:@call" if how == "call" else "waq:book:salalah-06~1"
+    with pytest.raises(RuntimeError):
+        warmup.process(dialogue.id, tap(button, "x", "wamid.A"))
+    assert len(deal_updates(w)) == 1 and len(booked_notes(w)) == 1
+    dialogue.refresh_from_db()
+    assert dialogue.booking.get("requested_at")
+
+
 def test_a_time_tapped_before_the_hand_over_ran_hands_over_once(v4, monkeypatch):
     """The time arrives while the call tap's hand-over has not run yet (it
     goes after the answer now): the booking hands over, the late hand-over

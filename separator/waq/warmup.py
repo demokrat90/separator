@@ -1387,8 +1387,10 @@ def request_call(dialogue_id):
     the `call` node (form or its fallback) asks when suits, then the deal
     goes to the manager (hand_over) - after the answer, so slow Bitrix or
     Telegram calls never delay it, and whatever happened to the send."""
-    status = send_node(dialogue_id, "call").status
-    hand_over(dialogue_id)
+    try:
+        status = send_node(dialogue_id, "call").status
+    finally:
+        hand_over(dialogue_id)
     return status
 
 
@@ -1404,8 +1406,10 @@ def book_card(dialogue_id, card_id):
     def build(ctx):
         return node_message(ctx, "card_call", _card_values(ctx, card))
 
-    status = dialogue_send(dialogue_id, build).status
-    hand_over(dialogue_id)
+    try:
+        status = dialogue_send(dialogue_id, build).status
+    finally:
+        hand_over(dialogue_id)
     return status
 
 
