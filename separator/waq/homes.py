@@ -160,13 +160,27 @@ def validate_stock(stock):
 # ---------------------------------------------------------------------- cards
 
 
+def record_exact(home):
+    """A record's card shows an exact price (no "From"): its lots (variants
+    with a price) all cost the same, or - without lots - the record is not
+    marked price_from."""
+    prices = {
+        (variant.get("usd"), variant.get("omr"))
+        for variant in home.get("variants") or []
+        if isinstance(variant, dict) and _number(variant.get("usd")) and _number(variant.get("omr"))
+    }
+    if prices:
+        return len(prices) == 1
+    return not home.get("price_from")
+
+
 def record_card(home):
     return Card(
         card_id=home["id"],
         home=home,
         usd=int(home["usd"]),
         omr=int(home["omr"]),
-        exact=not home.get("price_from"),
+        exact=record_exact(home),
     )
 
 
@@ -193,13 +207,14 @@ def homes_count(home):
 
 def type_card(home):
     """One card for a home type with several homes: the record's id (its plan
-    and call buttons work as for any record card), "from" the cheapest lot
-    (no lots: the record's own price)."""
+    and call buttons work as for any record card), "from" the cheapest lot -
+    an exact price when every lot costs the same (record_exact); no lots:
+    the record's own price."""
     lots = lot_cards(home)
     if not lots:
         return record_card(home)
     cheapest = _cheapest_first(lots)[0]
-    return Card(card_id=home["id"], home=home, usd=cheapest.usd, omr=cheapest.omr, exact=False)
+    return Card(card_id=home["id"], home=home, usd=cheapest.usd, omr=cheapest.omr, exact=record_exact(home))
 
 
 def variant_cards(home):
@@ -239,7 +254,7 @@ def find_card(stock, card_id):
             home=home,
             usd=int(usd) if _number(usd) else 0,
             omr=int(omr) if _number(omr) else 0,
-            exact=not home.get("price_from"),
+            exact=record_exact(home),
         )
     try:
         index = int(variant)

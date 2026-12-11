@@ -224,6 +224,11 @@ def zone_name(phone, payload=None):
     return getattr(localtime.client_timezone(phone, payload), "key", "") or localtime.DEFAULT_TZ
 
 
+# A zone named by its country, not its city (Oman's zone: "Oman time", not
+# "Muscat time" - the capital is not where every Omani customer lives).
+ZONE_NAMES = {"Asia/Muscat": "Oman"}
+
+
 def tz_label(script, phone, payload=None):
     """{tz}: the short city of the customer's time zone (zone_name: the
     browser's zone from the lead, else by the number's country code) - the
@@ -231,7 +236,7 @@ def tz_label(script, phone, payload=None):
     -> "Buenos Aires") - through the script's tz_label (just "{city}" if not
     set: any wording around it belongs to the script)."""
     key = zone_name(phone, payload)
-    city = key.split("/")[-1].replace("_", " ")
+    city = ZONE_NAMES.get(key) or key.split("/")[-1].replace("_", " ")
     template = script.get("tz_label") if isinstance(script.get("tz_label"), str) else "{city}"
     return scenario.render(template, {"city": city})
 

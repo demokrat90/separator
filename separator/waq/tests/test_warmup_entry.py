@@ -5,6 +5,7 @@ own resort only, none there: a person); one home type with several lots goes
 as one "from" card (single_type_caption); the script's own placeholders
 (phrases). Synthetic stock and texts only."""
 
+import copy
 import json
 
 import pytest
@@ -75,8 +76,9 @@ def v3_script():
     script = load("warmup_script.json")
     script["phrases"] = {"manager_north": "TEST MANAGER N", "manager_south": "TEST MANAGER S"}
     script["carousel"]["single_type_caption"] = (
-        "TEST TYPE {n} homes: *{title} - {resort_short}*\n{bua}{garden_range} · {handover_short}\n*From ${usd} (OMR {omr})*"
+        "TEST TYPE {n} homes: *{title} - {resort_short}*\n{bua}{garden_range} · {handover_short}\n*{price_from}${usd} (OMR {omr})*"
     )
+    script["carousel"]["price_from_word"] = "From "
     nodes = script["nodes"]
     topics = [{"title": "TEST Topic A", "go": "why"}, {"title": "TEST Topic B", "go": "pay"}]
     nodes["bridge"]["text"] = "TEST BRIDGE HOME"
@@ -94,6 +96,7 @@ def v3_script():
     # pay without its own "Not ready yet": the freed place shows.
     nodes["pay"]["buttons"] = [{"title": "Choose call time", "go": "@call"}, {"title": "TEST Topic A", "go": "why"}]
     nodes["pay"]["by_entry"] = {NORTH: {"text": "TEST PAY N"}, SOUTH: {"text": "TEST PAY S"}}
+    nodes["plan"]["by_entry"] = {SOUTH: {"text": "TEST PLAN S {title}: {bua}{garden_or_plot}."}}
     for node_id in ("plan", "plan_missing"):
         for button in nodes[node_id]["buttons"]:
             if button["go"] == "pay":
@@ -483,8 +486,70 @@ def test_a_record_without_lots_but_several_homes_is_a_type_card(v3):
     dialogue = dialogue_for(v3.flow, dict(NORTH_LEAD))
     warmup.start(dialogue.id)
     assert body_of(last(v3.bot)).startswith("TEST TYPE 3 homes:")
-    assert "From $300,000" in body_of(last(v3.bot))
+    # One price for every home (a record not marked price_from): exact, no "From".
+    assert body_of(last(v3.bot)).endswith("\n*$300,000 (OMR 150,000)*")
     assert ids_of(last(v3.bot)) == ["waq:pdf:n-type", "waq:book:n-type"]
+
+
+def test_type_card_with_one_price_for_every_home_is_exact(v3):
+    lots = [("150 m² garden", 300000), ("170 m² garden", 300000)]
+    stock = type_stock(lots=lots)
+    card = homes.type_card(stock["homes"][0])
+    assert card.exact and card.usd == 300000
+    assert homes.find_card(stock, "n-type").exact  # its plan and call buttons: exact too
+    text, problem = homes.card_body(card, scenario.carousel(v3_script()))
+    assert problem == "" and text.endswith("\n$300,000 (OMR 150,000) TEST")  # card_body_exact
+    set_stock(v3, stock)
+    dialogue = dialogue_for(v3.flow, dict(NORTH_LEAD))
+    warmup.start(dialogue.id)
+    body = body_of(last(v3.bot))
+    assert body.startswith("TEST TYPE 2 homes:") and body.endswith("\n*$300,000 (OMR 150,000)*")
+    assert "From" not in body
+    # Different prices: "From", exactly as before.
+    assert not homes.type_card(type_stock()["homes"][0]).exact
+
+
+def test_one_priced_site_record_with_four_homes_is_an_exact_type_card(v3):
+    """The site's chalet with one price and four homes (no lots, not
+    price_from): a type card, "4 homes", the price without "From"."""
+    stock = copy.deepcopy(v3.flow.warmup_homes)
+    home = next(h for h in stock["homes"] if h["id"] == "salalah-02")
+    assert homes.homes_count(home) == 4 and not home.get("price_from")
+    for other in stock["homes"]:
+        if other["community"] == NORTH and other["type"] == "chalet" and other["id"] != "salalah-02":
+            other["available"] = False
+    set_stock(v3, stock)
+    dialogue = dialogue_for(v3.flow, {**NORTH_LEAD, "property_type": "Chalet"})
+    warmup.start(dialogue.id)
+    body = body_of(last(v3.bot))
+    assert body.startswith("TEST TYPE 4 homes:") and body.endswith("\n*$299,996 (OMR 115,383)*")
+    assert ids_of(last(v3.bot)) == ["waq:pdf:salalah-02", "waq:book:salalah-02"]
+
+
+def test_plan_by_entry(v3, uploads):
+    stock = stock_of(
+        record("n-1", NORTH, "villa", 400000, plan_image="https://example.test/plan-n.webp"),
+        record("s-1", SOUTH, "villa", 300000, plan_image="https://example.test/plan-s.webp"),
+    )
+    set_stock(v3, stock)
+    south = dialogue_for(v3.flow, dict(SOUTH_LEAD))
+    warmup.process(south.id, interactive_tap("waq:pdf:s-1", "PDF & floor plan", "wamid.S"))
+    assert body_of(last(v3.bot)) == "TEST PLAN S Test villa s-1: 50 m²."
+    assert ids_of(last(v3.bot)) == ["waq:go:@call", "waq:go:pay", "waq:go:notready"]  # the plan's own buttons
+    north = dialogue_for(v3.flow, dict(NORTH_LEAD), phone=CUSTOMER_2)
+    warmup.process(north.id, interactive_tap("waq:pdf:n-1", "PDF & floor plan", "wamid.N"))
+    assert body_of(last(v3.bot)).startswith("TEST PLAN (Test villa n-1")
+
+
+@pytest.mark.parametrize("zone, label", [("Asia/Muscat", "Oman TZ"), ("Asia/Dubai", "Dubai TZ"),
+                                         ("Europe/London", "London TZ")])
+def test_omans_zone_is_named_by_the_country(zone, label):
+    script = load("warmup_script.json")
+    assert warmup.tz_label(script, "+15550100001", {"client_timezone": zone}) == label
+
+
+def test_an_omani_number_gets_oman_time():
+    assert warmup.tz_label({"tz_label": "{city} time"}, "+96891234567") == "Oman time"
 
 
 def test_type_fields_range_count_and_cheapest_lot():
