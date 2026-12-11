@@ -1,7 +1,8 @@
 """Notifications to a person about a lead with a flow (WaqFlow).
 
 Channels, each only if set on the flow:
-  - Bitrix: im.notify.system.add to flow.notify_bitrix_user_id;
+  - Bitrix: im.notify.system.add to flow.notify_bitrix_user_id, only the
+    kinds listed in flow.notify_bitrix_kinds (empty = every kind);
   - Telegram (flow.notify_telegram): flow.notify_telegram_chat_id only. Empty
     = no Telegram (a notify_error "no chat"); the global alert chat is for
     technical alerts and never gets a flow notification.
@@ -29,6 +30,33 @@ KIND_DEAL_NOT_UPDATED = "deal_not_updated"
 KIND_BOOKED = "booked"  # a call was requested (form or slot button)
 KIND_HUMAN = "human"  # the customer asked for a person in the chat
 KIND_WARMUP = "warmup"  # no carousel, a misconfigured script, "No" after "Yes"...
+KINDS = (
+    KIND_FAILED,
+    KIND_UNDELIVERED,
+    KIND_QUESTION,
+    KIND_UNCLEAR,
+    KIND_DEAL_NOT_UPDATED,
+    KIND_BOOKED,
+    KIND_HUMAN,
+    KIND_WARMUP,
+)
+
+
+def kind_list(value):
+    """The kinds of a notify_bitrix_kinds value (comma-separated, case and
+    spaces ignored)."""
+    return [part.strip().lower() for part in str(value or "").split(",") if part.strip()]
+
+
+def unknown_kinds(value):
+    return [kind for kind in kind_list(value) if kind not in KINDS]
+
+
+def bitrix_gets(flow, kind):
+    """The flow's Bitrix recipient gets this kind: notify_bitrix_kinds is
+    empty (every kind) or lists it."""
+    kinds = kind_list(getattr(flow, "notify_bitrix_kinds", ""))
+    return not kinds or kind in kinds
 
 QUESTION_MAX = 1000
 
@@ -56,12 +84,13 @@ def question_text(lead, question):
 
 def notify(lead, kind, text):
     """Send `text` (plus the deal reference) through the channels of the
-    lead's flow. Never raises. `kind` is for the error record only."""
+    lead's flow. Never raises. `kind`: for the error record, and Bitrix gets
+    only the flow's notify_bitrix_kinds (Telegram gets every kind)."""
     try:
         flow = lead.flow if lead.flow_id else None
         if flow is None:
             return
-        wants_bitrix = bool(flow.notify_bitrix_user_id)
+        wants_bitrix = bool(flow.notify_bitrix_user_id) and bitrix_gets(flow, kind)
         wants_telegram = bool(flow.notify_telegram)
         if not (wants_bitrix or wants_telegram):
             return

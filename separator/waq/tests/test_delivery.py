@@ -891,3 +891,64 @@ def test_delivered_after_read_keeps_its_time_and_no_second_comment(env, hour):
     assert comments(env).count("AI: доставлено с опозданием") == 1
     # A repeat changes nothing.
     assert tasks.process_status(lead.id, delivered) == "unchanged"
+
+
+# ------------------------------------------------------ Bitrix kinds (v4, 11.12)
+
+
+@pytest.mark.parametrize("kinds", ["", "  "])
+def test_empty_bitrix_kinds_send_every_kind_to_bitrix(env, kinds):
+    flow = flow_with_notify(notify_bitrix_kinds=kinds)
+    lead = sent_lead(flow)
+    for kind in notify.KINDS:
+        notify.notify(lead, kind, f"TEXT {kind}")
+    assert [n["MESSAGE"].split("\n")[0] for n in notifications(env)] == [f"TEXT {k}" for k in notify.KINDS]
+    assert len(env.telegram) == len(notify.KINDS)
+
+
+def test_bitrix_kinds_filter_bitrix_only_telegram_gets_everything(env):
+    flow = flow_with_notify(notify_bitrix_kinds=" Booked ")
+    lead = sent_lead(flow)
+    for kind in notify.KINDS:
+        notify.notify(lead, kind, f"TEXT {kind}")
+    assert [n["MESSAGE"].split("\n")[0] for n in notifications(env)] == ["TEXT booked"]
+    assert all(n["USER_ID"] == 55 for n in notifications(env))
+    assert [text.split("\n")[0] for text, _chat in env.telegram] == [f"TEXT {k}" for k in notify.KINDS]
+    assert not WaqEvent.objects.filter(kind=WaqEvent.KIND_NOTIFY_ERROR).exists()
+
+
+def test_bitrix_kinds_several_and_no_bitrix_user(env):
+    flow = flow_with_notify(notify_bitrix_kinds="booked,deal_not_updated, human")
+    lead = sent_lead(flow)
+    for kind in notify.KINDS:
+        notify.notify(lead, kind, f"TEXT {kind}")
+    assert [n["MESSAGE"].split("\n")[0] for n in notifications(env)] == [
+        "TEXT deal_not_updated", "TEXT booked", "TEXT human",
+    ]
+    nobody = flow_with_notify(campaign_id="90000000077", notify_bitrix_user_id=None, notify_bitrix_kinds="booked")
+    other = sent_lead(nobody, phone="+447700900222")
+    notify.notify(other, notify.KIND_BOOKED, "TEXT")
+    assert len(notifications(env)) == 3
+
+
+def test_flow_clean_refuses_unknown_bitrix_kinds():
+    from django.core.exceptions import ValidationError
+
+    flow = flow_with_notify(notify_bitrix_kinds="booked, bookd")
+    with pytest.raises(ValidationError) as error:
+        flow.full_clean()
+    assert "notify_bitrix_kinds" in error.value.message_dict
+    assert "bookd" in error.value.message_dict["notify_bitrix_kinds"][0]
+    for value in ("", "booked", " BOOKED , deal_not_updated ", ",".join(notify.KINDS)):
+        flow.notify_bitrix_kinds = value
+        flow.full_clean()  # no error
+
+
+def test_bitrix_kinds_field_is_in_the_flow_admin():
+    from django.contrib import admin as django_admin
+
+    from separator.waq.models import WaqFlow
+
+    model_admin = django_admin.site._registry[WaqFlow]
+    fields = [f for _name, options in model_admin.fieldsets for f in options["fields"]]
+    assert "notify_bitrix_kinds" in fields

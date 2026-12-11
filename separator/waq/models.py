@@ -141,6 +141,18 @@ class WaqFlow(models.Model):
     )
 
     notify_bitrix_user_id = models.PositiveIntegerField(null=True, blank=True)
+    # The notification kinds (notify.KINDS) that go to Bitrix, comma-separated;
+    # empty = every kind. Telegram always gets every kind.
+    notify_bitrix_kinds = models.CharField(
+        max_length=255,
+        blank=True,
+        default="",
+        db_default="",
+        help_text=(
+            "Виды уведомлений в Битрикс через запятую (failed, undelivered, question, unclear, "
+            "deal_not_updated, booked, human, warmup); пусто — все. Telegram получает все"
+        ),
+    )
     notify_telegram = models.BooleanField(default=False)
     # The only Telegram chat of this flow's notifications (they may carry the
     # customer's name, number and question). Empty = no Telegram at all: the
@@ -209,6 +221,13 @@ class WaqFlow(models.Model):
         from . import homes, scenario
 
         errors = {}
+        from . import notify
+
+        unknown = notify.unknown_kinds(self.notify_bitrix_kinds)
+        if unknown:
+            errors["notify_bitrix_kinds"] = [
+                f"unknown kind(s): {', '.join(unknown)}; known: {', '.join(notify.KINDS)}"
+            ]
         if self.warmup_script or self.warmup_enabled:
             problems = scenario.validate(self.warmup_script)
             if problems:

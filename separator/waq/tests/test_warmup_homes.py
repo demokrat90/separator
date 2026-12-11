@@ -543,12 +543,29 @@ def test_the_warmup_migration_only_adds():
 
     loader = MigrationLoader(None, ignore_no_migrations=True)
     waq = sorted(name for app, name in loader.disk_migrations if app == "waq")
-    assert waq[-1] == "0013_warmup"
+    assert "0013_warmup" in waq
     migration = loader.disk_migrations[("waq", "0013_warmup")]
     kinds = {type(op).__name__ for op in migration.operations}
     assert kinds == {"AddField", "AlterField", "CreateModel"}
     altered = [op for op in migration.operations if type(op).__name__ == "AlterField"]
     assert [(op.model_name, op.name) for op in altered] == [("waqmessage", "kind")]
+
+
+def test_the_bitrix_kinds_migration_only_adds_a_field_with_a_default():
+    """0014 (v4, 11.12): the last one; one new field, filled by the database
+    for rows written by the code running before the release (db_default)."""
+    from django.db.migrations.loader import MigrationLoader
+
+    loader = MigrationLoader(None, ignore_no_migrations=True)
+    waq = sorted(name for app, name in loader.disk_migrations if app == "waq")
+    assert waq[-1] == "0014_waqflow_notify_bitrix_kinds"
+    migration = loader.disk_migrations[("waq", waq[-1])]
+    assert migration.dependencies == [("waq", "0013_warmup")]
+    assert [(type(op).__name__, op.model_name, op.name) for op in migration.operations] == [
+        ("AddField", "waqflow", "notify_bitrix_kinds")
+    ]
+    field = migration.operations[0].field
+    assert field.default == "" and field.db_default == "" and field.blank
 
 
 @pytest.mark.django_db
