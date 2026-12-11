@@ -220,8 +220,8 @@ def test_a_variant_of_the_base_text_is_not_checked_against_the_others_placeholde
         ({"usd_x": "x"}, "phrases.usd_x: not a usable placeholder name"),
         ({"Bad-Name": "x"}, "phrases.Bad-Name: not a usable placeholder name"),
         ({"who": ""}, "phrases.who: must be a non-empty text"),
-        ({"who": "{tz}"}, "phrases.who: at most 200 chars, no placeholders"),
-        ({"who": "x" * 201}, "phrases.who: at most 200 chars, no placeholders"),
+        ({"who": "{tz}"}, "phrases.who: no placeholders, not {tz}"),
+        ({"who": "x" * 201}, "phrases.who: at most 200 chars"),
         (["x"], "phrases: must map"),
     ],
 )

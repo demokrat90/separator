@@ -147,6 +147,17 @@ def state(dialogue):
     return dialogue.state
 
 
+def booking_of(dialogue):
+    """The dialogue's booking without the hand-over mark (requested_at: when
+    a call button handed the deal over, see test_warmup_call.py)."""
+    dialogue.refresh_from_db()
+    return {k: v for k, v in dialogue.booking.items() if k != "requested_at"}
+
+
+def local_now(phone=CUSTOMER, payload=None):
+    return warmup.local_now(phone, payload)
+
+
 # ----------------------------------------------------------------------- start
 
 
@@ -457,13 +468,18 @@ def test_slot_button_books_the_call(w):
     assert body_of(last(w.bot)) == node_text(w.flow, "booked_slot", slot="Tomorrow afternoon")
     dialogue.refresh_from_db()
     assert dialogue.state == WaqDialogue.STATE_BOOKED and dialogue.booked_at
-    assert dialogue.booking == {"slot": "Tomorrow afternoon", "home": ""}
+    assert booking_of(dialogue) == {"slot": "Tomorrow afternoon", "home": ""}
+    assert dialogue.booking["requested_at"]  # handed over by the @call tap
+    # The stage and the responsible changed once, at the @call tap.
     updates = [data for method, data in w.bot.bitrix if method == "crm.deal.update"]
     assert updates == [{"id": dialogue.deal_id, "fields": {"STAGE_ID": "C1:BOOKED", "ASSIGNED_BY_ID": 31}}]
     assert ("crm.contact.update", {"id": "501", "fields": {"ASSIGNED_BY_ID": 31}}) in w.bot.bitrix
     zone = warmup.localtime.display_timezone(CUSTOMER).key
-    assert f"AI: ЗАПИСЬ НА ЗВОНОК · Tomorrow afternoon ({zone})" in comments_of(w.bot)
-    assert any(kind == notify.KIND_BOOKED for _, kind, _t in w.notified)
+    assert (
+        f"AI: ЗАПИСЬ НА ЗВОНОК · клиент выбрал время: Tomorrow afternoon ({zone}) · у клиента сейчас {local_now()}"
+        in comments_of(w.bot)
+    )
+    assert len([k for _, k, _t in w.notified if k == notify.KIND_BOOKED]) == 2
     assert w.flow.warmup_script["openline_notes"]["booked"] in [e["args"][2] for e in w.bot.open_line]
     # The bot is out after the booking.
     assert warmup.process(dialogue.id, text_message("thanks", "wamid.C")) == "silent: booked"
@@ -481,7 +497,11 @@ def test_form_answer_books_with_the_form_values(w):
     dialogue.refresh_from_db()
     assert dialogue.booking == {"form": form, "home": "One-bedroom twin villa"}
     zone = warmup.localtime.display_timezone(CUSTOMER).key
-    assert f"AI: ЗАПИСЬ НА ЗВОНОК · Fri 11 Dec, 10:30, Zoom ({zone}) · дом: One-bedroom twin villa" in comments_of(w.bot)
+    # No call button before the form: this is the first call request.
+    assert (
+        f"AI: ЗАПИСЬ НА ЗВОНОК · клиент попросил звонок · время: Fri 11 Dec, 10:30, Zoom ({zone})"
+        f" · у клиента сейчас {local_now()} · дом: One-bedroom twin villa"
+    ) in comments_of(w.bot)
     assert not WaqEvent.objects.filter(kind=WaqEvent.KIND_WARMUP, data__step="form token mismatch").exists()
 
 
@@ -706,8 +726,7 @@ def test_book_a_call_on_a_card_keeps_the_card(w):
         w.flow, "card_call_fallback", home_label="Three-bedroom villa, single storey · Lubana Island"
     )
     warmup.process(dialogue.id, tap("waq:go:@slot:0", message_id="wamid.B"))
-    dialogue.refresh_from_db()
-    assert dialogue.booking == {"slot": "Tomorrow morning", "home": "Three-bedroom villa, single storey"}
+    assert booking_of(dialogue) == {"slot": "Tomorrow morning", "home": "Three-bedroom villa, single storey"}
 
 
 # ------------------------------------------------------------- send conditions
@@ -1592,12 +1611,16 @@ def test_typed_time_after_choose_call_time_books_the_call(w):
     assert body_of(last(w.bot)) == node_text(w.flow, "booked_slot", slot="Thursday 3pm")
     dialogue.refresh_from_db()
     assert dialogue.state == WaqDialogue.STATE_BOOKED and dialogue.booked_at
-    assert dialogue.booking == {"slot": "Thursday 3pm", "text": "Thursday 3pm", "home": ""}
+    assert booking_of(dialogue) == {"slot": "Thursday 3pm", "text": "Thursday 3pm", "home": ""}
     assert booked_updates(w) == [{"id": dialogue.deal_id, "fields": {"STAGE_ID": "C1:BOOKED", "ASSIGNED_BY_ID": 31}}]
     assert ("crm.contact.update", {"id": "501", "fields": {"ASSIGNED_BY_ID": 31}}) in w.bot.bitrix
     zone = warmup.localtime.display_timezone(CUSTOMER).key
-    assert f"AI: ЗАПИСЬ НА ЗВОНОК · Thursday 3pm ({zone})" in comments_of(w.bot)
-    assert [t for _, kind, t in w.notified if kind == notify.KIND_BOOKED] == [f"AI: ЗАПИСЬ НА ЗВОНОК · Thursday 3pm ({zone})"]
+    chosen = f"AI: ЗАПИСЬ НА ЗВОНОК · клиент выбрал время: Thursday 3pm ({zone}) · у клиента сейчас {local_now()}"
+    assert chosen in comments_of(w.bot)
+    assert [t for _, kind, t in w.notified if kind == notify.KIND_BOOKED] == [
+        f"AI: ЗАПИСЬ НА ЗВОНОК · клиент попросил звонок · время не назвал · у клиента сейчас {local_now()}",
+        chosen,
+    ]
     assert w.flow.warmup_script["openline_notes"]["booked"] in [e["args"][2] for e in w.bot.open_line]
     assert WaqEvent.objects.filter(kind=WaqEvent.KIND_WARMUP, data__step="slot typed").count() == 1
     assert not [n for n in w.notified if n[1] == notify.KIND_QUESTION]
@@ -1611,8 +1634,7 @@ def test_typed_time_after_book_a_call_on_a_card_keeps_the_card(w):
     assert ask_for_a_time(w, dialogue, how="card").last_node == "card_call_fallback"
     assert warmup.process(dialogue.id, text_message("Friday 11am", "wamid.B")) == "booked (sent)"
     assert body_of(last(w.bot)) == node_text(w.flow, "booked_slot", slot="Friday 11am")
-    dialogue.refresh_from_db()
-    assert dialogue.booking == {"slot": "Friday 11am", "text": "Friday 11am", "home": "Three-bedroom villa, single storey"}
+    assert booking_of(dialogue) == {"slot": "Friday 11am", "text": "Friday 11am", "home": "Three-bedroom villa, single storey"}
     assert len(booked_updates(w)) == 1
     assert any("дом: Three-bedroom villa, single storey" in c for c in comments_of(w.bot))
 
@@ -1625,7 +1647,8 @@ def test_stop_after_the_call_fallback_is_still_a_stop(w, word):
     assert body_of(last(w.bot)) == node_text(w.flow, "stop_done")
     assert state(dialogue) == WaqDialogue.STATE_STOPPED
     assert WaqPhone.objects.get(phone=CUSTOMER).opted_out
-    assert booked_updates(w) == [] and dialogue.booking == {}
+    # The deal went to the manager at the @call tap; the stop changes it no more.
+    assert len(booked_updates(w)) == 1 and list(dialogue.booking) == ["requested_at"]
 
 
 @pytest.mark.parametrize("question", ["are you a bot?", "Is this AI? Thursday 3pm", "ты бот?"])
@@ -1635,15 +1658,14 @@ def test_bot_question_after_the_call_fallback_gets_the_bot_node(w, question):
     assert warmup.process(dialogue.id, text_message(question, "wamid.B")) == warmup.SENT
     assert body_of(last(w.bot)) == node_text(w.flow, "bot")
     assert state(dialogue) == WaqDialogue.STATE_ACTIVE
-    assert booked_updates(w) == []
+    assert len(booked_updates(w)) == 1  # at the @call tap only
 
 
 def test_typed_button_title_after_the_call_fallback_stays_the_button(w):
     dialogue = dialogue_for(w.flow)
     ask_for_a_time(w, dialogue)
     assert warmup.process(dialogue.id, text_message("tomorrow morning", "wamid.B")) == "booked (sent)"
-    dialogue.refresh_from_db()
-    assert dialogue.booking == {"slot": "Tomorrow morning", "home": ""}  # the button's title, no typed text
+    assert booking_of(dialogue) == {"slot": "Tomorrow morning", "home": ""}  # the button's title, no typed text
     assert not WaqEvent.objects.filter(data__step="slot typed").exists()
     other = dialogue_for(w.flow, phone="+447700900111")
     ask_for_a_time(w, other)
@@ -1663,7 +1685,8 @@ def test_redelivered_typed_time_books_once(w, django_capture_on_commit_callbacks
         assert tasks.process_reply(dialogue.lead_id, message) in ("duplicate", tasks.NOT_WAITING)
     assert [body_of(p) for p in payloads(w.bot)][1:] == [node_text(w.flow, "booked_slot", slot="Monday 10:30")]
     assert len(booked_updates(w)) == 1
-    assert len([t for _, kind, t in w.notified if kind == notify.KIND_BOOKED]) == 1
+    # The @call tap's and the time's: never a third.
+    assert len([t for _, kind, t in w.notified if kind == notify.KIND_BOOKED]) == 2
     assert WaqMessage.objects.filter(direction="in", wamid="wamid.TWICE").count() == 1
     dialogue.refresh_from_db()
     assert dialogue.inbound_count == 2
@@ -1678,7 +1701,11 @@ def test_text_that_is_not_a_day_or_time_still_goes_to_holding(w, text):
     assert state(dialogue) == WaqDialogue.STATE_ACTIVE
     assert [t for _, kind, t in w.notified if kind == notify.KIND_QUESTION][0].endswith(text)
     assert WaqEvent.objects.filter(data__step="typed after the call node: not a day or time").count() == 1
-    assert booked_updates(w) == []
+    # The deal went to the manager at the @call tap; holding changes nothing there.
+    assert len(booked_updates(w)) == 1
+    assert [t for _, kind, t in w.notified if kind == notify.KIND_BOOKED] == [
+        f"AI: ЗАПИСЬ НА ЗВОНОК · клиент попросил звонок · время не назвал · у клиента сейчас {local_now()}"
+    ]
 
 
 def test_a_time_is_read_only_right_after_the_call_fallback(w):
@@ -2272,7 +2299,8 @@ def test_browser_zone_fills_tz_of_the_call_fallback_and_the_slot_booking(w):
     assert warmup.process(dialogue.id, tap("waq:go:@slot:1", "whatever", "wamid.B")) == "booked (sent)"
     assert body_of(last(w.bot)) == node_text(w.flow, "booked_slot", slot="Tomorrow afternoon", tz=tz)
     comments = comments_of(w.bot)
-    assert "AI: ЗАПИСЬ НА ЗВОНОК · Tomorrow afternoon (Asia/Tokyo)" in comments
+    assert any("клиент выбрал время: Tomorrow afternoon (Asia/Tokyo) · у клиента сейчас" in c for c in comments)
+    assert comments[-2].endswith("(Asia/Tokyo)")  # the hand-over: the local time is Tokyo's
     assert not any("Europe/London" in comment for comment in comments)
 
 
@@ -2303,7 +2331,7 @@ def test_browser_zone_in_the_form_booking_and_its_data(w):
     message = {"id": "wamid.F", "type": "interactive", "text": hooks.FORM_TEXT, "payload": "waq:form", "form": form}
     assert warmup.process(dialogue.id, message) == "booked (sent)"
     assert body_of(last(w.bot)) == node_text(w.flow, "booked", day="Fri 11 Dec", time="10:30", format="Zoom", tz=tz)
-    assert "AI: ЗАПИСЬ НА ЗВОНОК · Fri 11 Dec, 10:30, Zoom (Asia/Tokyo)" in comments_of(w.bot)
+    assert any("клиент выбрал время: Fri 11 Dec, 10:30, Zoom (Asia/Tokyo)" in c for c in comments_of(w.bot))
 
 
 def test_blank_browser_zone_keeps_the_number_in_the_booking(w):
@@ -2312,4 +2340,4 @@ def test_blank_browser_zone_keeps_the_number_in_the_booking(w):
     warmup.process(dialogue.id, tap("waq:go:@call", "Choose call time", "wamid.ASK"))
     assert body_of(last(w.bot)) == node_text(w.flow, "call_fallback", tz=warmup.tz_label(w.flow.warmup_script, UK))
     warmup.process(dialogue.id, tap("waq:go:@slot:1", "whatever", "wamid.B"))
-    assert "AI: ЗАПИСЬ НА ЗВОНОК · Tomorrow afternoon (Europe/London)" in comments_of(w.bot)
+    assert any("клиент выбрал время: Tomorrow afternoon (Europe/London)" in c for c in comments_of(w.bot))

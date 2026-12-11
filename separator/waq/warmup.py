@@ -6,8 +6,14 @@ With it the bot keeps talking inside the WhatsApp 24 h window:
   start      carousel of homes for the quiz answers (homes.py), then the
              `bridge` node after bridge_delay_seconds if the customer is silent;
   buttons    nodes of the script (scenario.py) and the actions @call, @slot,
-             @stop, @other_coast, @human; card buttons "PDF & floor plan"
-             (plan image / document) and "Book a call" (form);
+             @asap, @stop, @other_coast, @human; card buttons "PDF & floor
+             plan" (plan image / document) and "Book a call" (form);
+  call       any call button (@call, a card's "Book a call") hands the deal
+             to the manager at once (stage, responsible, comment, people),
+             once per dialogue; then the call node asks when suits (its
+             buttons by the customer's local hour: day_buttons). The answer
+             (a time button, @asap, a typed day and time) books: the second
+             comment and notification, the answer node, the bot is out;
   form       a WhatsApp Flow answer (nfm_reply) books a call: the bot is out;
   free text  an answer by the model from the flow's facts (agent.py), or
              `holding` + a person is notified; with the model off, a day and
@@ -130,6 +136,11 @@ COMMENT_MEDIA = "AI: медиа в диалоге · посмотреть вру
 COMMENT_NO_AFTER_QUAL = "AI: клиент нажал «нет» после квала · посмотреть вручную"
 COMMENT_STOP = "AI: клиент попросил больше не писать"
 COMMENT_BOOKED = "AI: ЗАПИСЬ НА ЗВОНОК"
+CALL_REQUESTED = "клиент попросил звонок"
+CALL_NO_TIME = "время не назвал"
+CALL_TIME = "время"
+CALL_TIME_CHOSEN = "клиент выбрал время"
+CALL_LOCAL_NOW = "у клиента сейчас"
 COMMENT_OPERATOR_FIRST = "AI: оператор уже пишет клиенту · прогрев не начат"
 COMMENT_LATE = "AI: КВАЛ, окно 24 ч закрыто · прогрев не начат"
 WINDOW_CLOSED = "24 h window closed"
@@ -177,6 +188,13 @@ class Context:
     script: dict
     cfg: WaqSettings
     caption_values: dict = field(default_factory=dict)  # {other_resort} for a one-home other coast
+    now: object = None  # the moment the message is built for (dry run); None = clock()
+
+
+def clock():
+    """Now, for what depends on the customer's local time (the call node's
+    buttons, "у клиента сейчас"); tests and the dry run set the moment."""
+    return timezone.now()
 
 
 def _queue(task, args, countdown=None):
@@ -245,7 +263,7 @@ def _base_values(ctx):
     """Every node: the script's phrases, {tz} and the stock's prices
     ({usd_<id>}..., homes.stock_values)."""
     return {
-        **scenario.phrases(ctx.script),
+        **scenario.phrases(ctx.script, entry_of(ctx.lead)),
         **homes.stock_values(ctx.flow.warmup_homes),
         "tz": tz_label(ctx.script, ctx.lead.phone, ctx.lead.payload),
     }
@@ -289,7 +307,21 @@ def _notready_title(script):
     return ""
 
 
-def _reply_buttons(node_id, node, dialogue=None, script=None, entry=""):
+def buttons_for_now(node, phone, payload=None, moment=None):
+    """(node, tag): a node with day_buttons gets them as its `buttons` while
+    the customer's local hour is in [from_hour, to_hour) - tag "d" - else
+    keeps its own - tag "n"; a node without them: (node, '')."""
+    day = node.get(scenario.DAY_BUTTONS) if isinstance(node, dict) else None
+    if not isinstance(day, dict):
+        return node, ""
+    zone = localtime.client_timezone(phone, payload)
+    hour = (moment or clock()).astimezone(zone).hour
+    if day.get("from_hour", 0) <= hour < day.get("to_hour", 0):
+        return {**node, "buttons": day.get("buttons") or []}, scenario.DAY_TAG
+    return node, scenario.NIGHT_TAG
+
+
+def _reply_buttons(node_id, node, dialogue=None, script=None, entry="", tag=""):
     """The node's buttons for this dialogue (`node` as resolved for the
     lead's entry): a topic already read (or this node itself) gives its place
     to the first unread topic of the entry's bridge, or is dropped; "Show
@@ -318,7 +350,7 @@ def _reply_buttons(node_id, node, dialogue=None, script=None, entry=""):
                 unread = (NOTREADY, notready)
             go, title = unread
             taken.add(go)
-        result.append({"id": scenario.go_button_id(go, index), "title": title, "node": node_id})
+        result.append({"id": scenario.go_button_id(go, index, tag), "title": title, "node": node_id})
     return result
 
 
@@ -382,7 +414,8 @@ def node_message(ctx, node_id, values=None, tidy=False):
         raise scenario.Misconfigured(f"node {node_id}: empty text")
     if len(text) > scenario.BODY_MAX:
         raise scenario.Misconfigured(f"node {node_id}: {len(text)} chars after filling, max {scenario.BODY_MAX}")
-    buttons = _reply_buttons(node_id, node, ctx.dialogue, ctx.script, entry)
+    node, tag = buttons_for_now(node, ctx.lead.phone, ctx.lead.payload, ctx.now)
+    buttons = _reply_buttons(node_id, node, ctx.dialogue, ctx.script, entry, tag)
     if buttons:
         payload = {
             "messaging_product": "whatsapp",
@@ -1124,6 +1157,10 @@ def go(dialogue_id, button_id, fallback_title=""):
     target = button_id[len(scenario.GO_PREFIX):]
     if target.startswith(scenario.ACTION_SLOT + ":") or target == scenario.ACTION_SLOT:
         return booking_slot(dialogue_id, _slot_title(dialogue_id, button_id, fallback_title))
+    if target == scenario.ACTION_ASAP:
+        return booking_slot(
+            dialogue_id, _slot_title(dialogue_id, button_id, fallback_title), answer=scenario.BOOKED_ASAP
+        )
     if target.startswith("@"):
         return action(dialogue_id, target)
     dialogue = WaqDialogue.objects.select_related("flow").get(pk=dialogue_id)
@@ -1146,29 +1183,42 @@ def _hidden_for_entry(dialogue_id, lead, what):
 
 
 def _slot_title(dialogue_id, button_id, fallback_title):
-    """The title of a tapped @slot button, from its node by index (the node
-    is the one the button was last sent with)."""
+    """The title of a tapped @slot / @asap button: the title it was last sent
+    with (last_buttons: what the customer saw - a dialogue started on an
+    older script keeps its old titles), else from its node (by the id's set
+    and index; @asap by its action), else the tapped title as received."""
     dialogue = WaqDialogue.objects.get(pk=dialogue_id)
     flow = dialogue.flow
     all_nodes = scenario.entry_nodes(flow.warmup_script if flow else {}, entry_of(_lead(dialogue)))
-    try:
-        index = int(button_id.rsplit(":", 1)[1])
-    except (IndexError, ValueError):
-        index = None
+    tag, index = scenario.slot_index(button_id)
     for button in dialogue.last_buttons or []:
         if button.get("id") != button_id:
             continue
+        title = str(button.get("title") or "").strip()
+        if title:
+            return title[:scenario.BUTTON_TITLE_MAX]
         node = all_nodes.get(button.get("node"))
-        if node is not None and index is not None:
-            buttons = node.get("buttons") or []
-            if index < len(buttons) and buttons[index].get("go") == scenario.ACTION_SLOT:
-                return buttons[index]["title"]
+        if node is None:
+            continue
+        if button_id == scenario.go_button_id(scenario.ACTION_ASAP, 0):
+            found = [b for b in scenario.all_buttons(node) if b.get("go") == scenario.ACTION_ASAP]
+            if found:
+                return found[0]["title"]
+            continue
+        if index is None or (not tag and scenario.DAY_BUTTONS in node):
+            continue  # a plain index of an older script: the node's sets differ now
+        day = node.get(scenario.DAY_BUTTONS) if isinstance(node.get(scenario.DAY_BUTTONS), dict) else {}
+        buttons = (day.get("buttons") if tag == scenario.DAY_TAG else node.get("buttons")) or []
+        if index < len(buttons) and buttons[index].get("go") == scenario.ACTION_SLOT:
+            return buttons[index]["title"]
     return (fallback_title or "").strip()[:scenario.BUTTON_TITLE_MAX]
 
 
 def action(dialogue_id, name):
     if name == scenario.ACTION_CALL:
-        return send_node(dialogue_id, "call").status
+        return request_call(dialogue_id)
+    if name == scenario.ACTION_ASAP:
+        return go(dialogue_id, scenario.go_button_id(scenario.ACTION_ASAP, 0))
     if name == scenario.ACTION_STOP:
         return stop(dialogue_id)
     if name == scenario.ACTION_OTHER_COAST:
@@ -1302,13 +1352,23 @@ def plan(dialogue_id, card_id):
     return dialogue_send(dialogue_id, lambda ctx: node_message(ctx, node_id, values, tidy=True)).status
 
 
+def request_call(dialogue_id):
+    """A call button (@call, the model's "call", an @slot without a title):
+    the deal goes to the manager now (hand_over), then the `call` node (form
+    or its fallback) asks when suits."""
+    hand_over(dialogue_id)
+    return send_node(dialogue_id, "call").status
+
+
 def book_card(dialogue_id, card_id):
-    """Book a call on a card: the card is kept for the booking, then the
-    `card_call` node (form or its fallback) with {home_label}."""
+    """Book a call on a card: the card is kept for the booking, the deal goes
+    to the manager now (hand_over), then the `card_call` node (form or its
+    fallback) with {home_label}."""
     card = _card(dialogue_id, card_id)
     if card is None:
-        return send_node(dialogue_id, "call").status
+        return request_call(dialogue_id)
     WaqDialogue.objects.filter(pk=dialogue_id).update(book_card_id=card.card_id[:128])
+    hand_over(dialogue_id)
 
     def build(ctx):
         return node_message(ctx, "card_call", _card_values(ctx, card))
@@ -1382,13 +1442,14 @@ def booked_slot_node(script, slot):
     return "booked_slot"
 
 
-def booking_slot(dialogue_id, slot, said=""):
-    """A call request by a slot: a tapped @slot title, the model's time, or
-    the customer's typed day and time (`said`: their words, kept for people
-    when {slot} had to be cleaned or cut)."""
+def booking_slot(dialogue_id, slot, said="", answer=None):
+    """A call request by a slot: a tapped @slot / @asap title, the model's
+    time, or the customer's typed day and time (`said`: their words, kept for
+    people when {slot} had to be cleaned or cut). `answer`: the answer node
+    (booked_asap), else booked_slot_node by the slot."""
     slot = (slot or "").strip()
     if not slot:
-        return send_node(dialogue_id, "call").status
+        return request_call(dialogue_id)
     dialogue = WaqDialogue.objects.select_related("lead").get(pk=dialogue_id)
     zone = zone_name(dialogue.phone, _lead_payload(dialogue))
     summary = f"{slot} ({zone})"
@@ -1400,26 +1461,92 @@ def booking_slot(dialogue_id, slot, said=""):
         one_line = re.sub(r"\s+", " ", said)
         if one_line != slot:
             people = f"{summary} · {SAID_LABEL}: «{one_line[:SLOT_SAID_MAX]}»"
-    return _book(
-        dialogue_id, booking, lambda script: booked_slot_node(script, slot), {"slot": slot, "summary": summary}, people, True
-    )
+    node_id = answer or (lambda script: booked_slot_node(script, slot))
+    return _book(dialogue_id, booking, node_id, {"slot": slot, "summary": summary}, people, True)
+
+
+def local_now(phone, payload=None, moment=None):
+    """"21:05 (Asia/Muscat)": the customer's local time now, for people."""
+    zone = localtime.client_timezone(phone, payload)
+    return f"{(moment or clock()).astimezone(zone):%H:%M} ({getattr(zone, 'key', zone)})"
+
+
+def call_text(first, summary, local, title=""):
+    """The deal comment and the notification of a call request, for people:
+    the first one of the dialogue says the customer asked for a call and the
+    time (or that they named none); after the hand-over, the time chosen;
+    always the customer's local time now and the home (if any)."""
+    parts = [COMMENT_BOOKED]
+    if first:
+        parts.append(CALL_REQUESTED)
+        parts.append(f"{CALL_TIME}: {summary}" if summary else CALL_NO_TIME)
+    else:
+        parts.append(f"{CALL_TIME_CHOSEN}: {summary}" if summary else CALL_NO_TIME)
+    parts.append(f"{CALL_LOCAL_NOW} {local}")
+    if title:
+        parts.append(f"дом: {title}")
+    return " · ".join(parts)
+
+
+def _booked_card(dialogue):
+    if dialogue.book_card_id and dialogue.flow is not None:
+        return homes.find_card(dialogue.flow.warmup_homes, dialogue.book_card_id)
+    return None
+
+
+def hand_over(dialogue_id):
+    """A call button: the deal goes to the manager now, once per dialogue -
+    stage and responsible (warmup_booked_*), a comment and a notification
+    ("клиент попросил звонок", no time yet, the customer's local time).
+    Marked under the row lock (booking.requested_at) before any effect: a
+    second tap, or the time chosen later, never repeats them. Nothing while
+    the dialogue does not answer or the flow may not send (manual stop,
+    warmup off, not a test number). Returns "handed over", "already" or ''."""
+    with transaction.atomic():
+        dialogue = WaqDialogue.objects.select_for_update().filter(pk=dialogue_id).first()
+        if dialogue is None or dialogue.state not in WaqDialogue.ANSWERING_STATES:
+            return ""
+        lead = _lead(dialogue)
+        flow = lead.flow if dialogue.flow_id else None
+        if flow is None or not applies(lead):
+            return ""
+        booking = dialogue.booking if isinstance(dialogue.booking, dict) else {}
+        if booking.get("requested_at"):
+            _event(lead, WaqEvent.KIND_WARMUP, step="call requested again")
+            return "already"
+        dialogue.booking = {**booking, "requested_at": timezone.now().isoformat()}
+        dialogue.save(update_fields=["booking"])
+        card = _booked_card(dialogue)
+    _event(lead, WaqEvent.KIND_WARMUP, step="call requested")
+    deal_failed = _update_booked_deal(lead)
+    text = call_text(True, "", local_now(lead.phone, lead.payload), card.title if card else "")
+    _comment(lead, text)
+    notify.notify(lead, notify.KIND_BOOKED, text)
+    if deal_failed:
+        alerts.send_alert(f"warmup call request, but the deal was not updated (deal {lead.deal_id})")
+        notify.notify(lead, notify.KIND_DEAL_NOT_UPDATED, f"{COMMENT_BOOKED} · {BOOKED_NOT_UPDATED}")
+    return "handed over"
 
 
 def _book(dialogue_id, booking, node_id, values, summary, token_ok):
-    """A call request: booked, the answer node (an id, or a function of the
-    script giving it), the deal, a comment, people."""
+    """A call request with its time: booked, the answer node (an id, or a
+    function of the script giving it), a comment, people. The deal's stage
+    and responsible change here only if no call button handed it over
+    before (a dialogue started on an older script, the form, the model)."""
     now = timezone.now()
     with transaction.atomic():
         dialogue = WaqDialogue.objects.select_for_update().filter(pk=dialogue_id).first()
         if dialogue is None or dialogue.state not in WaqDialogue.ANSWERING_STATES:
             return "silent"
-        card = None
-        if dialogue.book_card_id and dialogue.flow is not None:
-            card = homes.find_card(dialogue.flow.warmup_homes, dialogue.book_card_id)
+        card = _booked_card(dialogue)
         title = card.title if card else ""
+        before = dialogue.booking if isinstance(dialogue.booking, dict) else {}
+        requested_at = before.get("requested_at")
         dialogue.state = WaqDialogue.STATE_BOOKED
         dialogue.booked_at = now
         dialogue.booking = {**booking, "home": title}
+        if requested_at:
+            dialogue.booking["requested_at"] = requested_at
         dialogue.save(update_fields=["state", "booked_at", "booking"])
         lead = _lead(dialogue)
         if not token_ok:
@@ -1432,8 +1559,8 @@ def _book(dialogue_id, booking, node_id, values, summary, token_ok):
         return node_message(ctx, node_id(ctx.script) if callable(node_id) else node_id, extra)
 
     outcome = dialogue_send(dialogue_id, build, states=(WaqDialogue.STATE_BOOKED,))
-    deal_failed = _update_booked_deal(lead)
-    text = " · ".join(part for part in (COMMENT_BOOKED, summary, f"дом: {title}" if title else "") if part)
+    deal_failed = False if requested_at else _update_booked_deal(lead)
+    text = call_text(not requested_at, summary, local_now(lead.phone, lead.payload), title)
     _comment(lead, text)
     notify.notify(lead, notify.KIND_BOOKED, text)
     if deal_failed:

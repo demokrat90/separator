@@ -13,8 +13,9 @@ Shape (see the spec, addendum A/B/E):
                   "handover_months", "resort_names", "card_overrides",
                   "button_pdf", "button_call", "max_cards"},
      "nodes": {"<id>": {"text", "buttons": [{"title", "go"}], "flow_cta", "fallback",
+                        "day_buttons": {"from_hour", "to_hour", "buttons"},
                         "by_entry": {"<community_slug>": {"text", "buttons"}}}},
-     "phrases": {"<name>": "text"},
+     "phrases": {"<name>": "text" | {"text", "by_entry": {"<community_slug>": "text"}}},
      "openline_notes": {"start", "booked", "human", "stopped", "operator", "fallback"},
      "form_fields": {"day": "<form key>", "time": "<form key>", "format": "<form key>"},
      "tz_label": "{city} ...",
@@ -27,7 +28,16 @@ The entry of a lead is the page its quiz was on: lead.payload community_slug
 (a resort's page), '' for the home page. A node's by_entry holds the text and
 / or the buttons for an entry (a missing key: the node's own); each variant is
 validated as a node. phrases: the script's own placeholders for the node texts
-(e.g. who calls), kept in the script, not in the code. Validation runs when the flow is saved (WaqFlow.clean) AND right before
+(e.g. who calls), kept in the script, not in the code; a phrase given as
+{"text", "by_entry"} differs by entry, and its texts may hold the plain
+(text-only) phrases ({manager} = {manager_salalah} for Salalah's leads).
+
+day_buttons: the node's buttons while the customer's local hour is in
+from_hour <= h < to_hour (the call fallback: "Later today" by day,
+"Tomorrow morning" at night); `buttons` the rest of the time. by_entry may
+not change the buttons of such a node.
+
+Validation runs when the flow is saved (WaqFlow.clean) AND right before
 every send (the script may have been changed from a shell).
 """
 
@@ -54,7 +64,9 @@ ACTION_STOP = "@stop"
 ACTION_OTHER_COAST = "@other_coast"
 ACTION_HUMAN = "@human"
 ACTION_SLOT = "@slot"
-ACTIONS = (ACTION_CALL, ACTION_STOP, ACTION_OTHER_COAST, ACTION_HUMAN, ACTION_SLOT)
+# "As soon as possible": a booking by the button's title, answered by booked_asap.
+ACTION_ASAP = "@asap"
+ACTIONS = (ACTION_CALL, ACTION_STOP, ACTION_OTHER_COAST, ACTION_HUMAN, ACTION_SLOT, ACTION_ASAP)
 
 # Meta Cloud API limits.
 BUTTON_TITLE_MAX = 20
@@ -124,6 +136,11 @@ TOP_LEVEL_KEYS = (
     "phrases",
 )
 ENTRY_KEY = "by_entry"
+DAY_BUTTONS = "day_buttons"
+# Button-id tags of a node with day_buttons: its day set, its other set
+# (a node without day_buttons keeps the plain "@slot:<index>").
+DAY_TAG = "d"
+NIGHT_TAG = "n"
 ENTRY_FIELDS = ("text", "buttons")
 ENTRY_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 PHRASE_MAX = 200
@@ -183,12 +200,36 @@ def entry_nodes(script, entry_slug=""):
     return {node_id: resolve(node, entry_slug) for node_id, node in nodes(script).items()}
 
 
-def phrases(script):
-    """The script's own placeholders ({manager_salalah} ...): name -> text."""
+def _raw_phrases(script):
     value = (script or {}).get("phrases") if isinstance(script, dict) else None
     if not isinstance(value, dict):
         return {}
-    return {key: text for key, text in value.items() if not is_comment(key) and isinstance(text, str)}
+    return {key: text for key, text in value.items() if not is_comment(key)}
+
+
+def phrase_names(script):
+    """Every phrase name (a placeholder a node text may use)."""
+    return {key for key, text in _raw_phrases(script).items() if isinstance(text, (str, dict))}
+
+
+def phrases(script, entry_slug=""):
+    """The script's own placeholders ({manager_salalah} ...): name -> text, as
+    the lead of this entry gets them: a {"text", "by_entry"} phrase takes its
+    entry's text (else its own) filled with the plain phrases. Raises
+    Misconfigured on a placeholder that is not a plain phrase."""
+    raw = _raw_phrases(script)
+    plain = {key: text for key, text in raw.items() if isinstance(text, str)}
+    result = dict(plain)
+    for key, value in raw.items():
+        if not isinstance(value, dict):
+            continue
+        variants = value.get(ENTRY_KEY) if isinstance(value.get(ENTRY_KEY), dict) else {}
+        text = variants.get(entry_slug) if entry_slug else None
+        if not isinstance(text, str):
+            text = value.get("text")
+        if isinstance(text, str):
+            result[key] = render(text, plain)
+    return result
 
 
 def type_caption(script):
@@ -269,8 +310,12 @@ def topics(script, entry_slug=""):
     ]
 
 
+# The answer to the "As soon as possible" button (@asap); required once a
+# button goes to @asap.
+BOOKED_ASAP = "booked_asap"
+
 # Nodes the code itself sends by id (not only through a button).
-SENT_BY_CODE = REQUIRED_NODES + ("plan_missing", "notready", BOOKED_SLOT_LONG, BOOKED_SLOT_OWN_TZ)
+SENT_BY_CODE = REQUIRED_NODES + ("plan_missing", "notready", BOOKED_SLOT_LONG, BOOKED_SLOT_OWN_TZ, BOOKED_ASAP)
 
 
 def reachable_nodes(script, entry_slug=""):
@@ -287,17 +332,37 @@ def reachable_nodes(script, entry_slug=""):
             continue
         found.add(node_id)
         node = all_nodes[node_id]
-        targets = [node.get("fallback")] + [b.get("go") for b in node.get("buttons") or [] if isinstance(b, dict)]
+        targets = [node.get("fallback")] + [b.get("go") for b in all_buttons(node) if isinstance(b, dict)]
         todo.extend(t for t in targets if isinstance(t, str) and t in all_nodes and t not in found)
     return found
 
 
-def go_button_id(go, index):
-    """The reply-button id of a node button. @slot buttons carry their index:
-    the title is restored from the node, never from the id."""
+def all_buttons(node):
+    """Both button sets of a node: `buttons`, then day_buttons' (if any)."""
+    if not isinstance(node, dict):
+        return []
+    buttons = node.get("buttons") if isinstance(node.get("buttons"), list) else []
+    day = node.get(DAY_BUTTONS)
+    day_buttons = day.get("buttons") if isinstance(day, dict) and isinstance(day.get("buttons"), list) else []
+    return list(buttons) + list(day_buttons)
+
+
+def go_button_id(go, index, tag=""):
+    """The reply-button id of a node button. @slot buttons carry their index
+    (with the set's tag in a node with day_buttons: "@slot:d1", "@slot:n1"):
+    the title is restored from what was sent, never read from the id."""
     if go == ACTION_SLOT:
-        return f"{GO_PREFIX}{ACTION_SLOT}:{index}"
+        return f"{GO_PREFIX}{ACTION_SLOT}:{tag}{index}"
     return f"{GO_PREFIX}{go}"
+
+
+def slot_index(button_id):
+    """(tag, index) of an @slot button id ("waq:go:@slot:d1" -> ("d", 1);
+    the plain "@slot:1" -> ("", 1)); (None, None) if it is not one."""
+    match = re.fullmatch(re.escape(GO_PREFIX + ACTION_SLOT) + r":([a-z]?)(\d+)", button_id or "")
+    if not match:
+        return None, None
+    return match.group(1), int(match.group(2))
 
 
 # ------------------------------------------------------------------ validation
@@ -392,20 +457,16 @@ def _validate_carousel(errors, value):
                     errors.append(f"carousel.card_overrides.{home_id}.{field}: must be a text")
 
 
-def _validate_node(errors, node_id, node, all_nodes, allowed=NODE_PLACEHOLDERS, where=None):
-    where = where or f"nodes.{node_id}"
-    text = node.get("text", "")
-    _check_text(errors, f"{where}.text", text, BODY_MAX, allowed, required=node_id not in EMPTY_TEXT_ALLOWED, stock=True)
-    buttons = node.get("buttons", [])
+def _validate_buttons(errors, where, buttons, all_nodes):
     if buttons is None:
         buttons = []
     if not isinstance(buttons, list):
-        errors.append(f"{where}.buttons: must be a list")
-        buttons = []
+        errors.append(f"{where}: must be a list")
+        return []
     if len(buttons) > BUTTONS_MAX:
-        errors.append(f"{where}.buttons: {len(buttons)} buttons, max {BUTTONS_MAX}")
+        errors.append(f"{where}: {len(buttons)} buttons, max {BUTTONS_MAX}")
     for index, button in enumerate(buttons):
-        bwhere = f"{where}.buttons[{index}]"
+        bwhere = f"{where}[{index}]"
         if not isinstance(button, dict):
             errors.append(f"{bwhere}: must be an object")
             continue
@@ -416,13 +477,47 @@ def _validate_node(errors, node_id, node, all_nodes, allowed=NODE_PLACEHOLDERS, 
         elif go.startswith("@"):
             if go not in ACTIONS:
                 errors.append(f"{bwhere}: unknown action {go}")
+            elif go == ACTION_ASAP and BOOKED_ASAP not in all_nodes:
+                errors.append(f"{bwhere}: {ACTION_ASAP} needs the node {BOOKED_ASAP}")
         elif go not in all_nodes:
             errors.append(f"{bwhere}: go to a missing node {go!r}")
         elif len(go_button_id(go, index)) > BUTTON_ID_MAX:
             errors.append(f"{bwhere}: button id too long")
     titles = [b.get("title") for b in buttons if isinstance(b, dict)]
     if len(set(titles)) != len(titles):
-        errors.append(f"{where}.buttons: duplicate titles")
+        errors.append(f"{where}: duplicate titles")
+    return buttons
+
+
+def _validate_day_buttons(errors, where, node, all_nodes):
+    """day_buttons: {"from_hour", "to_hour", "buttons"}, 0 <= from < to <= 24
+    (the customer's local hour), buttons as a node's; not on a form node."""
+    day = node[DAY_BUTTONS]
+    where = f"{where}.{DAY_BUTTONS}"
+    if not isinstance(day, dict):
+        errors.append(f"{where}: must be {{from_hour, to_hour, buttons}}")
+        return
+    unknown = [key for key in day if not is_comment(key) and key not in ("from_hour", "to_hour", "buttons")]
+    if unknown:
+        errors.append(f"{where}: unknown key(s) {', '.join(unknown)}")
+    hours = [day.get("from_hour"), day.get("to_hour")]
+    if not all(isinstance(h, int) and not isinstance(h, bool) and 0 <= h <= 24 for h in hours) or hours[0] >= hours[1]:
+        errors.append(f"{where}: from_hour and to_hour must be whole hours, 0 <= from_hour < to_hour <= 24")
+    if not isinstance(day.get("buttons"), list) or not day["buttons"]:
+        errors.append(f"{where}.buttons: must be a non-empty list")
+    else:
+        _validate_buttons(errors, f"{where}.buttons", day["buttons"], all_nodes)
+    if "flow_cta" in node:
+        errors.append(f"{where}: a form node has no reply buttons")
+
+
+def _validate_node(errors, node_id, node, all_nodes, allowed=NODE_PLACEHOLDERS, where=None):
+    where = where or f"nodes.{node_id}"
+    text = node.get("text", "")
+    _check_text(errors, f"{where}.text", text, BODY_MAX, allowed, required=node_id not in EMPTY_TEXT_ALLOWED, stock=True)
+    buttons = _validate_buttons(errors, f"{where}.buttons", node.get("buttons", []), all_nodes)
+    if DAY_BUTTONS in node:
+        _validate_day_buttons(errors, where, node, all_nodes)
     if "flow_cta" in node:
         cta = node.get("flow_cta")
         if not isinstance(cta, str) or not cta.strip() or len(cta) > FLOW_CTA_MAX:
@@ -459,13 +554,29 @@ def _validate_entries(errors, node_id, node, all_nodes, allowed):
         unknown = [key for key in variant if not is_comment(key) and key not in ENTRY_FIELDS]
         if unknown:
             errors.append(f"{where}.{slug}: only {', '.join(ENTRY_FIELDS)} may differ, not {', '.join(unknown)}")
+        if DAY_BUTTONS in node and "buttons" in variant:
+            errors.append(f"{where}.{slug}: the buttons of a node with {DAY_BUTTONS} may not differ by entry")
         _validate_node(errors, node_id, resolve(node, slug), all_nodes, allowed, where=f"{where}.{slug}")
+
+
+def _check_phrase(errors, where, text, plain):
+    """A phrase's text: non-empty, short; a plain phrase has no placeholders,
+    a variant's text only plain phrases (`plain`)."""
+    if not isinstance(text, str) or not text.strip():
+        errors.append(f"{where}: must be a non-empty text")
+    elif len(text) > PHRASE_MAX:
+        errors.append(f"{where}: at most {PHRASE_MAX} chars")
+    elif placeholders(text) - plain:
+        names = ", ".join("{" + name + "}" for name in sorted(placeholders(text) - plain))
+        what = "only plain phrases as placeholders" if plain else "no placeholders"
+        errors.append(f"{where}: {what}, not {names}")
 
 
 def _validate_phrases(errors, value):
     if not isinstance(value, dict):
-        errors.append("phrases: must map a placeholder name to a text")
+        errors.append("phrases: must map a placeholder name to a text or {text, by_entry}")
         return
+    plain = {name for name, text in value.items() if not is_comment(name) and isinstance(text, str)}
     for name, text in value.items():
         if is_comment(name):
             continue
@@ -473,10 +584,24 @@ def _validate_phrases(errors, value):
             errors.append(f"phrases.{name}: not a usable placeholder name")
         elif name in NODE_PLACEHOLDERS:
             errors.append(f"phrases.{name}: taken by a built-in placeholder")
-        if not isinstance(text, str) or not text.strip():
-            errors.append(f"phrases.{name}: must be a non-empty text")
-        elif len(text) > PHRASE_MAX or placeholders(text):
-            errors.append(f"phrases.{name}: at most {PHRASE_MAX} chars, no placeholders")
+        if not isinstance(text, dict):
+            _check_phrase(errors, f"phrases.{name}", text, frozenset())
+            continue
+        unknown = [key for key in text if not is_comment(key) and key not in ("text", ENTRY_KEY)]
+        if unknown:
+            errors.append(f"phrases.{name}: only text and {ENTRY_KEY}, not {', '.join(unknown)}")
+        _check_phrase(errors, f"phrases.{name}.text", text.get("text"), plain)
+        variants = text.get(ENTRY_KEY, {})
+        if not isinstance(variants, dict):
+            errors.append(f"phrases.{name}.{ENTRY_KEY}: must map a community_slug to a text")
+            continue
+        for slug, variant in variants.items():
+            if is_comment(slug):
+                continue
+            if not isinstance(slug, str) or not ENTRY_RE.match(slug):
+                errors.append(f"phrases.{name}.{ENTRY_KEY}.{slug}: not a community_slug")
+                continue
+            _check_phrase(errors, f"phrases.{name}.{ENTRY_KEY}.{slug}", variant, plain)
 
 
 def validate(script):
@@ -497,7 +622,7 @@ def validate(script):
     allowed = NODE_PLACEHOLDERS
     if "phrases" in script:
         _validate_phrases(errors, script["phrases"])
-        allowed = NODE_PLACEHOLDERS | set(phrases(script))
+        allowed = NODE_PLACEHOLDERS | phrase_names(script)
     for node_id in REQUIRED_NODES:
         if node_id not in all_nodes:
             errors.append(f"nodes.{node_id}: missing (required)")
