@@ -13,12 +13,16 @@ from django.conf import settings
 
 logger = logging.getLogger("django")
 
-DEFAULT_MODEL = "claude-opus-5-5"
+DEFAULT_MODEL = "claude-opus-5-6"
 DEFAULT_EFFORT = "low"
 REQUEST_TIMEOUT_SECONDS = 30.0
 MAX_RETRIES = 1  # bounded: one retry at most, never an endless loop
 MAX_TOKENS = 4000  # thinking is always on for this model and counts here
 MAX_TEXT_CHARS = 2000
+# Resends of a request whose answer did not match the schema (HTTP 200 with
+# stop_reason "schema_enforcement_failed", Claude 5.6 and later): bounded, on
+# top of the SDK's own MAX_RETRIES for network and 429 / 5xx errors.
+SCHEMA_RETRIES = 2
 
 # Quick-reply payloads we put on the template buttons at send time
 # (gate.build_template_payload): index 0 = yes, index 1 = no. Meta echoes the
@@ -118,6 +122,42 @@ def api_error_kind(exc):
     return type(exc).__name__
 
 
+class AnswerError(Exception):
+    """A response that carries no usable JSON answer; `kind` as in ClassifierUnavailable."""
+
+    def __init__(self, message, kind):
+        super().__init__(message)
+        self.kind = kind
+
+
+def request_json(client, **request):
+    """One structured-output request -> the parsed JSON answer.
+
+    The stop reason is checked before the content: only `end_turn` carries a
+    complete answer. A schema failure is discarded and the same request is sent
+    again, at most SCHEMA_RETRIES times. The answer is the LAST text block (an
+    earlier one can hold unfinished JSON). Raises AnswerError; SDK errors pass
+    through as they are.
+    """
+    for _ in range(SCHEMA_RETRIES + 1):
+        response = client.messages.create(**request)
+        stop_reason = getattr(response, "stop_reason", None)
+        if stop_reason != "schema_enforcement_failed":
+            break
+        logger.warning("waq: the answer did not match the schema (%s)", request.get("model"))
+    if stop_reason == "refusal":
+        raise AnswerError("model refused", kind="refusal")
+    if stop_reason != "end_turn":
+        raise AnswerError(f"no complete answer (stop_reason={stop_reason})", kind=str(stop_reason or "no_answer"))
+    texts = [block.text for block in response.content if getattr(block, "type", None) == "text"]
+    if not texts or not texts[-1]:
+        raise AnswerError(f"no text block (stop_reason={stop_reason})", kind="no_answer")
+    try:
+        return json.loads(texts[-1])
+    except ValueError as exc:
+        raise AnswerError(f"unparseable answer: {exc}", kind="bad_answer") from exc
+
+
 def message_text(message):
     """Text of an inbound message as received from the hook (slim dict)."""
     if not isinstance(message, dict):
@@ -162,7 +202,7 @@ def classify_local(message, yes_texts="", no_texts=""):
 
 
 def classify_text(text, project):
-    """One Claude call. Returns one of CLASSES or raises ClassifierUnavailable."""
+    """One Claude request. Returns one of CLASSES or raises ClassifierUnavailable."""
     api_key = getattr(settings, "ANTHROPIC_API_KEY", "") or ""
     if not api_key:
         raise ClassifierUnavailable("ANTHROPIC_API_KEY is not set", kind="no_api_key")
@@ -179,7 +219,8 @@ def classify_text(text, project):
         client = anthropic.Anthropic(
             api_key=api_key, timeout=REQUEST_TIMEOUT_SECONDS, max_retries=MAX_RETRIES
         )
-        response = client.messages.create(
+        answer = request_json(
+            client,
             model=model_name(),
             max_tokens=MAX_TOKENS,
             system=SYSTEM_PROMPT,
@@ -189,22 +230,14 @@ def classify_text(text, project):
                 "format": {"type": "json_schema", "schema": OUTPUT_SCHEMA},
             },
         )
+    except AnswerError as exc:
+        raise ClassifierUnavailable(str(exc), kind=exc.kind) from exc
     except Exception as exc:
         # Every SDK/API failure (400 credit balance, 401, 429, 5xx, timeout, ...)
-        # ends in the "LLM unavailable" branch; nothing is retried beyond MAX_RETRIES.
+        # ends in the "LLM unavailable" branch; the SDK retries at most MAX_RETRIES times.
         raise ClassifierUnavailable(f"{type(exc).__name__}: {str(exc)[:500]}", kind=api_error_kind(exc)) from exc
 
-    if getattr(response, "stop_reason", None) == "refusal":
-        raise ClassifierUnavailable("model refused", kind="refusal")
-    text_block = next(
-        (block.text for block in response.content if getattr(block, "type", None) == "text"), None
-    )
-    if not text_block:
-        raise ClassifierUnavailable(f"no text block (stop_reason={response.stop_reason})", kind="no_answer")
-    try:
-        label = json.loads(text_block).get("class")
-    except (ValueError, AttributeError) as exc:
-        raise ClassifierUnavailable(f"unparseable answer: {exc}", kind="bad_answer") from exc
+    label = answer.get("class") if isinstance(answer, dict) else None
     if label not in CLASSES:
         raise ClassifierUnavailable(f"unknown class {label!r}", kind="bad_answer")
     return label

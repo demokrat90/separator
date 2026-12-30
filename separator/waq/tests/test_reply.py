@@ -466,7 +466,7 @@ def test_claude_request_shape(fake_sdk):
     client = fake_sdk.clients[0]
     assert client["timeout"] == 30.0 and client["max_retries"] <= 1
     request = fake_sdk.requests[0]
-    assert request["model"] == "claude-opus-5-5"
+    assert request["model"] == "claude-opus-5-6"
     assert request["output_config"]["effort"] == "low"
     assert request["output_config"]["format"]["type"] == "json_schema"
     assert request["output_config"]["format"]["schema"]["properties"]["class"]["enum"] == classify.CLASSES
@@ -495,6 +495,64 @@ def test_claude_garbage_answer_becomes_unavailable(fake_sdk):
     fake_sdk.answer = "MAYBE"
     with pytest.raises(classify.ClassifierUnavailable):
         classify.classify_text("hello", "Test Project")
+
+
+# ------------------------------------------- structured output: stop reasons, blocks
+
+
+def _answer(*texts, stop_reason="end_turn"):
+    content = [SimpleNamespace(type="thinking", thinking="")]
+    content += [SimpleNamespace(type="text", text=text) for text in texts]
+    return SimpleNamespace(stop_reason=stop_reason, content=content)
+
+
+def _scripted(monkeypatch, fake_sdk, responses):
+    """The fake SDK answers with these responses, one per request."""
+    queue = list(responses)
+
+    def create(self, **kwargs):
+        self.owner.requests.append(kwargs)
+        return queue.pop(0)
+
+    monkeypatch.setattr(_FakeMessages, "create", create)
+
+
+def test_the_last_text_block_is_the_answer(fake_sdk, monkeypatch):
+    _scripted(monkeypatch, fake_sdk, [_answer('{"class": "ST', '{"class": "QUAL"}')])
+    assert classify.classify_text("yes", "Test Project") == "QUAL"
+
+
+def test_a_schema_failure_is_discarded_and_sent_again(fake_sdk, monkeypatch):
+    failed = _answer('{"class": "STOP"}', stop_reason="schema_enforcement_failed")
+    _scripted(monkeypatch, fake_sdk, [failed, _answer('{"class": "QUAL"}')])
+    assert classify.classify_text("yes", "Test Project") == "QUAL"
+    assert len(fake_sdk.requests) == 2 and fake_sdk.requests[0] == fake_sdk.requests[1]
+
+
+def test_schema_failures_are_retried_a_limited_number_of_times(fake_sdk, monkeypatch):
+    failed = _answer('{"class": "STOP"}', stop_reason="schema_enforcement_failed")
+    _scripted(monkeypatch, fake_sdk, [failed] * 10)
+    with pytest.raises(classify.ClassifierUnavailable) as caught:
+        classify.classify_text("yes", "Test Project")
+    assert caught.value.kind == "schema_enforcement_failed"
+    assert len(fake_sdk.requests) == classify.SCHEMA_RETRIES + 1
+
+
+@pytest.mark.parametrize("stop_reason", ["refusal", "max_tokens"])
+def test_an_incomplete_answer_is_never_used(fake_sdk, monkeypatch, stop_reason):
+    _scripted(monkeypatch, fake_sdk, [_answer('{"class": "QUAL"}', stop_reason=stop_reason)])
+    with pytest.raises(classify.ClassifierUnavailable) as caught:
+        classify.classify_text("yes", "Test Project")
+    assert caught.value.kind == stop_reason
+    assert len(fake_sdk.requests) == 1
+
+
+@pytest.mark.parametrize("texts, kind", [((), "no_answer"), (("not json",), "bad_answer"), (("[1]",), "bad_answer")])
+def test_an_unusable_answer_is_unavailable(fake_sdk, monkeypatch, texts, kind):
+    _scripted(monkeypatch, fake_sdk, [_answer(*texts)])
+    with pytest.raises(classify.ClassifierUnavailable) as caught:
+        classify.classify_text("yes", "Test Project")
+    assert caught.value.kind == kind
 
 
 # ------------------------------------------- Anthropic API errors (all -> unavailable)
@@ -576,7 +634,7 @@ def test_model_and_effort_defaults(fake_sdk, settings):
     settings.WAQ_ANTHROPIC_EFFORT = ""
     classify.classify_text("hello", "Test Project")
     request = fake_sdk.requests[0]
-    assert request["model"] == "claude-opus-5-5"
+    assert request["model"] == "claude-opus-5-6"
     assert request["output_config"]["effort"] == "low"
 
 

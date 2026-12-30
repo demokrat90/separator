@@ -36,7 +36,7 @@ WAQ_TG_TOKEN = env("WAQ_TG_TOKEN", default="")
 # Claude API key for reply classification; empty = the "LLM unavailable" branch.
 ANTHROPIC_API_KEY = env("ANTHROPIC_API_KEY", default="")
 # Model and effort for the classification call.
-WAQ_ANTHROPIC_MODEL = env("WAQ_ANTHROPIC_MODEL", default="claude-opus-5-5")
+WAQ_ANTHROPIC_MODEL = env("WAQ_ANTHROPIC_MODEL", default="claude-opus-5-6")
 WAQ_ANTHROPIC_EFFORT = env("WAQ_ANTHROPIC_EFFORT", default="low")
 
 BITRIX_OAUTH_URL = env("BITRIX_OAUTH_URL", default="https://oauth.bitrix24.tech")

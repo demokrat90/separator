@@ -962,6 +962,39 @@ def test_agent_reply_parses_structured_output(settings, monkeypatch):
         agent.reply("", [], "q", lead)
 
 
+def test_agent_retries_a_schema_failure_and_reads_the_last_text_block(settings, monkeypatch):
+    import anthropic
+    from types import SimpleNamespace
+
+    settings.ANTHROPIC_API_KEY = "test-key"
+
+    def answer(stop_reason, *texts):
+        return SimpleNamespace(stop_reason=stop_reason, content=[SimpleNamespace(type="text", text=t) for t in texts])
+
+    good = json.dumps({"action": "answer", "text": "Hi", "when": "", "reason": "facts"})
+    bad = json.dumps({"action": "stop", "text": "", "when": "", "reason": ""})
+    queue = []
+
+    class Client:
+        def __init__(self, **kwargs):
+            self.messages = self
+
+        def create(self, **kwargs):
+            return queue.pop(0)
+
+    monkeypatch.setattr(anthropic, "Anthropic", Client)
+    lead = WaqLead(phone=CUSTOMER, name="Test Person")
+    queue[:] = [answer("schema_enforcement_failed", bad), answer("end_turn", '{"action": "st', good)]
+    assert agent.reply("FACTS", [], "question", lead)["action"] == "answer"
+    assert queue == []
+
+    queue[:] = [answer("schema_enforcement_failed", bad)] * 10
+    with pytest.raises(agent.AgentUnavailable) as caught:
+        agent.reply("FACTS", [], "question", lead)
+    assert caught.value.kind == "schema_enforcement_failed"
+    assert len(queue) == 10 - (classify.SCHEMA_RETRIES + 1)
+
+
 def test_agent_has_no_updates_action_and_refuses_it(settings, monkeypatch):
     """The subscription is gone: the model is not offered "updates", and an
     answer with it is refused like any unknown action (holding + alert)."""

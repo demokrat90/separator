@@ -10,7 +10,6 @@ action, and for `answer` writes the answer, which the code checks before
 sending (length, banned words, links, phone numbers).
 """
 
-import json
 import logging
 import re
 
@@ -139,7 +138,7 @@ def build_prompt(facts, past, question, lead):
 
 
 def reply(facts, past, question, lead):
-    """One Claude call. Returns {"action", "text", "when", "reason"} or raises
+    """One Claude request. Returns {"action", "text", "when", "reason"} or raises
     AgentUnavailable."""
     api_key = getattr(settings, "ANTHROPIC_API_KEY", "") or ""
     if not api_key:
@@ -152,7 +151,8 @@ def reply(facts, past, question, lead):
         raise AgentUnavailable(f"anthropic SDK not installed: {exc}", kind="no_sdk") from exc
     try:
         client = anthropic.Anthropic(api_key=api_key, timeout=REQUEST_TIMEOUT_SECONDS, max_retries=MAX_RETRIES)
-        response = client.messages.create(
+        result = classify.request_json(
+            client,
             model=classify.model_name(),
             max_tokens=MAX_TOKENS,
             system=SYSTEM_PROMPT,
@@ -162,17 +162,10 @@ def reply(facts, past, question, lead):
                 "format": {"type": "json_schema", "schema": OUTPUT_SCHEMA},
             },
         )
+    except classify.AnswerError as exc:
+        raise AgentUnavailable(str(exc), kind=exc.kind) from exc
     except Exception as exc:
         raise AgentUnavailable(f"{type(exc).__name__}: {str(exc)[:500]}", kind=classify.api_error_kind(exc)) from exc
-    if getattr(response, "stop_reason", None) == "refusal":
-        raise AgentUnavailable("model refused", kind="refusal")
-    block = next((b.text for b in response.content if getattr(b, "type", None) == "text"), None)
-    if not block:
-        raise AgentUnavailable(f"no text block (stop_reason={response.stop_reason})", kind="no_answer")
-    try:
-        result = json.loads(block)
-    except ValueError as exc:
-        raise AgentUnavailable(f"unparseable answer: {exc}", kind="bad_answer") from exc
     if not isinstance(result, dict) or result.get("action") not in ACTIONS:
         raise AgentUnavailable("unknown action", kind="bad_answer")
     return {key: str(result.get(key) or "") for key in ("action", "text", "when", "reason")}
